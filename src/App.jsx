@@ -15,9 +15,9 @@ import {
 } from 'lucide-react';
 
 /**
- * Alpha 投資戰情室 v56.15 (完整整合版)
+ * Alpha 投資戰情室 v56.16 (完整整合版)
  * 
- * [v55.00 ~ v56.15 核心功能總覽]
+ * [v55.00 ~ v56.16 核心功能總覽]
  * 1. AI 模型全面升級：支援 gemini-3.8-flash (預設)、gemini-3.6-flash、gemini-3.5-flash-lite。
  * 2. 台股非交易時段精準校正：假日、週末、早於 09:00 或晚於 13:30 自動對齊最近一次交易日。
  * 3. 支援完整 OHLCV 手動修正歷史 K 線（開、高、低、收、量）。
@@ -148,9 +148,20 @@ const SirenBeacon = ({ level = 'green' }) => {
   );
 };
 
+// 動態波動度濾網 (Volatility-Adjusted Sizing)：VIX > 25 時自動將金字塔加碼間距擴大 1.5 倍
+const getVolatilityFilter = (m) => {
+  const vixVal = m?.vix?.value != null ? Number(m.vix.value) : null;
+  const isHighVol = vixVal !== null && vixVal > 25;
+  const multiplier = isHighVol ? 1.5 : 1.0;
+  const baseTiers = [5, 10, 15];
+  const adjustedTiers = baseTiers.map(t => Number((t * multiplier).toFixed(1)));
+  return { vixVal, isHighVol, multiplier, adjustedTiers };
+};
+
 // 參考圖示設計的「目前財經景氣指標儀表板」
 const EconomicCycleDashboard = ({ macroData, advice, macroLoading, onRefresh }) => {
   const angle = advice.cycleAngle ?? 62;
+  const volFilter = getVolatilityFilter(macroData);
   const badgeStyleMap = {
     red: 'bg-red-950/80 text-red-300 border border-red-500/50',
     yellow: 'bg-amber-950/80 text-amber-300 border border-amber-500/50',
@@ -346,6 +357,25 @@ const EconomicCycleDashboard = ({ macroData, advice, macroLoading, onRefresh }) 
             <span className="text-sm sm:text-base font-bold text-slate-100 tracking-wide">
               策略提示：<span className="text-cyan-200">{advice.strategyTip}</span>
             </span>
+          </div>
+
+          {/* 動態波動度濾網狀態列 (Volatility-Adjusted Sizing) */}
+          <div className={`rounded-xl px-4 py-2.5 border flex flex-col sm:flex-row items-center justify-between gap-2 text-xs sm:text-sm ${volFilter.isHighVol ? 'bg-red-950/50 border-red-500/60 text-red-200 shadow-[0_0_14px_rgba(239,68,68,0.2)]' : 'bg-slate-900/70 border-slate-700/80 text-slate-300'}`}>
+            <div className="flex items-center gap-2 font-semibold">
+              <span className={`px-2 py-0.5 rounded text-[11px] font-bold ${volFilter.isHighVol ? 'bg-red-500/30 text-red-200 border border-red-400/50 animate-pulse' : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'}`}>
+                {volFilter.isHighVol ? '高波動濾網已啟動 (1.5x)' : '波動度正常 (1.0x)'}
+              </span>
+              <span>
+                動態波動度濾網 (門檻 VIX 25)：目前 VIX {volFilter.vixVal !== null ? volFilter.vixVal.toFixed(2) : '--'}
+              </span>
+            </div>
+            <div className="font-mono text-xs text-slate-200">
+              金字塔加碼間距：
+              <span className={volFilter.isHighVol ? 'text-amber-300 font-bold ml-1' : 'text-cyan-300 font-bold ml-1'}>
+                S1 -{volFilter.adjustedTiers[0]}% / S2 -{volFilter.adjustedTiers[1]}% / S3 -{volFilter.adjustedTiers[2]}%
+              </span>
+              {volFilter.isHighVol && <span className="text-red-300 ml-1.5">(防恐慌過早打滿)</span>}
+            </div>
           </div>
         </div>
       )}
@@ -1997,6 +2027,10 @@ ${macroContextStr}
       const periodStr = `${timeframeMap[timeframe] || timeframe} (${startDate} 至 ${endDate})`;
       const strategyDesc = `${classLabel} / ${isDCA ? '定期定額' : '單筆投入'} / 加碼1:${ADDON_LABELS[settings.addon] || '無'} / 加碼2:${ADDON_LABELS[settings.addon2] || '無'}`;
       const macroContextStr = formatMacroPromptText(macroData);
+      const volFilter = getVolatilityFilter(macroData);
+      const volFilterPrompt = volFilter.isHighVol
+        ? `【動態波動度濾網已啟動 (Volatility-Adjusted Sizing)】：目前 VIX=${volFilter.vixVal.toFixed(2)}（高於 25 門檻），系統已強制將「跌幅金字塔」加碼間距擴大 1.5 倍（S1: -${volFilter.adjustedTiers[0]}% / S2: -${volFilter.adjustedTiers[1]}% / S3: -${volFilter.adjustedTiers[2]}%）。請嚴格依擴大後的間距評估加碼點位，避免在高波動恐慌下過早打滿額度！`
+        : `【動態波動度濾網 (Volatility-Adjusted Sizing)】：目前 VIX=${volFilter.vixVal !== null ? volFilter.vixVal.toFixed(2) : '無數據'}（未高於 25 門檻），維持標準 1.0 倍金字塔加碼間距（S1: -5% / S2: -10% / S3: -15%）。`;
 
       let prompt = "";
       if (customAnalysisType === 'STRATEGY_BACKTEST') {
@@ -2010,6 +2044,7 @@ ${macroContextStr}
 最新K線日期:${dataDate} 昨收:${formatPrice(prevClose)} 現價:${formatPrice(currentPrice)}
 數據：${keyMetrics}
 ${macroContextStr}
+${volFilterPrompt}
 指標：MA20=${latest.MA20?formatPrice(latest.MA20):'-'}, MA60=${latest.MA60?formatPrice(latest.MA60):'-'}, KD(${latest.K?formatPrice(latest.K):'-'},${latest.D?formatPrice(latest.D):'-'}), MACD=${latest.OSC?formatPrice(latest.OSC):'-'}, RSI=${latest.RSI6?formatPrice(latest.RSI6):'-'}, 布林下=${latest.BBL?formatPrice(latest.BBL):'-'}
 鐵律：現價>=昨收絕對禁買(HOLD/REDUCE)；現價<昨收絕對禁賣(HOLD/ADD)。${addOnConstraint}
 ${signalRules}
@@ -2028,6 +2063,7 @@ ${signalRules}
 最新K線日期:${dataDate} 昨收:${formatPrice(prevClose)} 現價:${formatPrice(currentPrice)}
 數據：${keyMetrics}
 ${macroContextStr}
+${volFilterPrompt}
 指標：MA20=${latest.MA20?formatPrice(latest.MA20):'-'}, MA60=${latest.MA60?formatPrice(latest.MA60):'-'}, KD(${latest.K?formatPrice(latest.K):'-'},${latest.D?formatPrice(latest.D):'-'}), MACD=${latest.OSC?formatPrice(latest.OSC):'-'}, RSI=${latest.RSI6?formatPrice(latest.RSI6):'-'}, 布林下=${latest.BBL?formatPrice(latest.BBL):'-'}
 鐵律：現價>=昨收絕對禁買(HOLD/REDUCE)；現價<昨收絕對禁賣(HOLD/ADD)。${addOnConstraint}
 濾網：1.大波動(MACD綠柱收斂/DIF金叉) 2.小波動(布林下緣) 3.大盤ETF(KD<20) 4.科技ETF(折價/RSI<30) 5.債券ETF(殖利率創高)。
@@ -2586,6 +2622,7 @@ ${signalRules}
 
   const bias20 = currentMA20 > 0 ? ((activeCandle.close - currentMA20) / currentMA20) * 100 : 0;
   const stockPrice = currentChartData.length > 0 ? currentChartData[currentChartData.length - 1].close : 0;
+  const currentVolFilter = getVolatilityFilter(macroData);
 
   let bbStatus = "區間內震盪";
   let bbColor = "text-yellow-400";
@@ -2648,7 +2685,7 @@ ${signalRules}
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex items-center justify-between h-16">
           <div className="flex items-center">
             <div className="bg-blue-600 p-2 rounded-lg"><TrendingUp className="h-6 w-6 text-white" /></div>
-            <span className="ml-3 text-xl font-bold tracking-wider">Alpha 投資戰情室 <span className="text-xs font-mono text-blue-400 bg-blue-950/60 px-2 py-0.5 rounded border border-blue-500/30 ml-1">v56.15</span></span>
+            <span className="ml-3 text-xl font-bold tracking-wider">Alpha 投資戰情室 <span className="text-xs font-mono text-blue-400 bg-blue-950/60 px-2 py-0.5 rounded border border-blue-500/30 ml-1">v56.16</span></span>
             {usdRate !== 1 && <span className="ml-4 text-xs bg-slate-700 px-2 py-1 rounded text-slate-300 flex items-center"><Globe className="w-3 h-3 mr-1"/> USD/TWD: {usdRate.toFixed(2)}</span>}
           </div>
           <div className="flex space-x-4">{['overview', 'history', 'chat', 'holdings', 'config'].map(tab => (<button key={tab} onClick={() => setActiveTab(tab)} className={`px-3 py-2 rounded-md text-sm font-medium transition-colors ${activeTab === tab ? 'bg-slate-900 text-blue-400' : 'text-slate-300 hover:bg-slate-700'}`}>{tab === 'overview' ? '資產總覽' : tab === 'history' ? '歷史走勢' : tab === 'chat' ? 'AI 助理' : tab === 'holdings' ? '持股明細' : '設定'}</button>))}</div>
@@ -3186,37 +3223,53 @@ ${signalRules}
                     </Card>
 
                     <Card title="動態操作劇本 (以現價推算)" className="lg:col-span-2">
-                      <div className="grid grid-cols-3 gap-2 h-full">
-                        <div className="border border-red-500/30 bg-red-900/10 rounded flex flex-col">
-                          <div className="text-center text-[10px] md:text-xs font-bold text-red-500 py-1.5 border-b border-red-500/30 bg-red-900/20">
-                            ① 強勢突破腳本
+                      <div className="flex flex-col gap-2 h-full">
+                        <div className="grid grid-cols-3 gap-2 flex-1">
+                          <div className="border border-red-500/30 bg-red-900/10 rounded flex flex-col">
+                            <div className="text-center text-[10px] md:text-xs font-bold text-red-500 py-1.5 border-b border-red-500/30 bg-red-900/20">
+                              ① 強勢突破腳本
+                            </div>
+                            <div className="flex-1 p-2 flex flex-col justify-around text-[10px] md:text-xs">
+                              <div className="flex justify-between"><span className="text-slate-400">進場</span><span className="font-mono text-white">{(stockPrice * 1.01).toFixed(2)}</span></div>
+                              <div className="flex justify-between"><span className="text-slate-400">停損</span><span className="font-mono text-green-400">{(stockPrice * 0.98).toFixed(2)}</span></div>
+                              <div className="flex justify-between"><span className="text-slate-400">目標</span><span className="font-mono text-red-400">{(stockPrice * 1.05).toFixed(2)}</span></div>
+                            </div>
                           </div>
-                          <div className="flex-1 p-2 flex flex-col justify-around text-[10px] md:text-xs">
-                            <div className="flex justify-between"><span className="text-slate-400">進場</span><span className="font-mono text-white">{(stockPrice * 1.01).toFixed(2)}</span></div>
-                            <div className="flex justify-between"><span className="text-slate-400">停損</span><span className="font-mono text-green-400">{(stockPrice * 0.98).toFixed(2)}</span></div>
-                            <div className="flex justify-between"><span className="text-slate-400">目標</span><span className="font-mono text-red-400">{(stockPrice * 1.05).toFixed(2)}</span></div>
+
+                          <div className="border border-yellow-500/30 bg-yellow-900/10 rounded flex flex-col">
+                            <div className="text-center text-[10px] md:text-xs font-bold text-yellow-500 py-1.5 border-b border-yellow-500/30 bg-yellow-900/20">
+                              ② 區間震盪腳本
+                            </div>
+                            <div className="flex-1 p-2 flex flex-col justify-around text-[10px] md:text-xs">
+                              <div className="flex justify-between"><span className="text-slate-400">進場</span><span className="font-mono text-white">{(stockPrice * 0.98).toFixed(2)}</span></div>
+                              <div className="flex justify-between"><span className="text-slate-400">停損</span><span className="font-mono text-green-400">{(stockPrice * 0.95).toFixed(2)}</span></div>
+                              <div className="flex justify-between"><span className="text-slate-400">目標</span><span className="font-mono text-red-400">{(stockPrice * 1.02).toFixed(2)}</span></div>
+                            </div>
+                          </div>
+
+                          <div className="border border-green-500/30 bg-green-900/10 rounded flex flex-col">
+                            <div className="text-center text-[10px] md:text-xs font-bold text-green-500 py-1.5 border-b border-green-500/30 bg-green-900/20">
+                              ③ 弱勢回測腳本
+                            </div>
+                            <div className="flex-1 p-2 flex flex-col justify-around text-[10px] md:text-xs">
+                              <div className="flex justify-between"><span className="text-slate-400">進場</span><span className="font-mono text-white">{(stockPrice * (1 - 0.07 * currentVolFilter.multiplier)).toFixed(2)}</span></div>
+                              <div className="flex justify-between"><span className="text-slate-400">停損</span><span className="font-mono text-green-400">{(stockPrice * (1 - 0.10 * currentVolFilter.multiplier)).toFixed(2)}</span></div>
+                              <div className="flex justify-between"><span className="text-slate-400">目標</span><span className="font-mono text-red-400">{(stockPrice * 0.97).toFixed(2)}</span></div>
+                            </div>
                           </div>
                         </div>
 
-                        <div className="border border-yellow-500/30 bg-yellow-900/10 rounded flex flex-col">
-                          <div className="text-center text-[10px] md:text-xs font-bold text-yellow-500 py-1.5 border-b border-yellow-500/30 bg-yellow-900/20">
-                            ② 區間震盪腳本
-                          </div>
-                          <div className="flex-1 p-2 flex flex-col justify-around text-[10px] md:text-xs">
-                            <div className="flex justify-between"><span className="text-slate-400">進場</span><span className="font-mono text-white">{(stockPrice * 0.98).toFixed(2)}</span></div>
-                            <div className="flex justify-between"><span className="text-slate-400">停損</span><span className="font-mono text-green-400">{(stockPrice * 0.95).toFixed(2)}</span></div>
-                            <div className="flex justify-between"><span className="text-slate-400">目標</span><span className="font-mono text-red-400">{(stockPrice * 1.02).toFixed(2)}</span></div>
-                          </div>
-                        </div>
-
-                        <div className="border border-green-500/30 bg-green-900/10 rounded flex flex-col">
-                          <div className="text-center text-[10px] md:text-xs font-bold text-green-500 py-1.5 border-b border-green-500/30 bg-green-900/20">
-                            ③ 弱勢回測腳本
-                          </div>
-                          <div className="flex-1 p-2 flex flex-col justify-around text-[10px] md:text-xs">
-                            <div className="flex justify-between"><span className="text-slate-400">進場</span><span className="font-mono text-white">{(stockPrice * 0.93).toFixed(2)}</span></div>
-                            <div className="flex justify-between"><span className="text-slate-400">停損</span><span className="font-mono text-green-400">{(stockPrice * 0.90).toFixed(2)}</span></div>
-                            <div className="flex justify-between"><span className="text-slate-400">目標</span><span className="font-mono text-red-400">{(stockPrice * 0.97).toFixed(2)}</span></div>
+                        {/* 動態波動度金字塔加碼價位參考 */}
+                        <div className={`px-2.5 py-1.5 rounded border text-[10px] md:text-xs flex flex-wrap items-center justify-between gap-2 ${currentVolFilter.isHighVol ? 'bg-red-950/40 border-red-500/40 text-red-200' : 'bg-slate-900/60 border-slate-700 text-slate-300'}`}>
+                          <span className="font-semibold">
+                            {currentVolFilter.isHighVol
+                              ? `⚡ VIX ${currentVolFilter.vixVal.toFixed(2)} > 25 (金字塔間距擴大 1.5x)`
+                              : `🛡️ 波動度濾網 (VIX ${currentVolFilter.vixVal !== null ? currentVolFilter.vixVal.toFixed(2) : '--'}｜標準 1.0x)`}
+                          </span>
+                          <div className="flex gap-3 font-mono">
+                            <span>S1(-{currentVolFilter.adjustedTiers[0]}%): <b className="text-amber-300">{(stockPrice * (1 - currentVolFilter.adjustedTiers[0] / 100)).toFixed(2)}</b></span>
+                            <span>S2(-{currentVolFilter.adjustedTiers[1]}%): <b className="text-amber-300">{(stockPrice * (1 - currentVolFilter.adjustedTiers[1] / 100)).toFixed(2)}</b></span>
+                            <span>S3(-{currentVolFilter.adjustedTiers[2]}%): <b className="text-amber-300">{(stockPrice * (1 - currentVolFilter.adjustedTiers[2] / 100)).toFixed(2)}</b></span>
                           </div>
                         </div>
                       </div>
