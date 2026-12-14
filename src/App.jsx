@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 
 /**
- * Alpha 投資戰情室 v56.17 (完整整合版)
+ * Alpha 投資戰情室 v56.18 (完整整合版)
  * 
  * [v55.00 ~ v56.08 核心功能總覽]
  * 1. AI 模型全面升級：支援 gemini-3.8-flash (預設)、gemini-3.6-flash、gemini-3.5-flash-lite。
@@ -56,9 +56,9 @@ const CATEGORY_STYLES = {
 };
 
 const AVAILABLE_MODELS = [
-  { id: 'gemini-3.7-flash', name: 'Gemini 3.7 Flash (最新預設)' },
+  { id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash (最新預設)' },
   { id: 'gemini-3.6-flash', name: 'Gemini 3.6 Flash (穩定版)' },
-  { id: 'gemini-3.7-flash-lite', name: 'Gemini 3.7 Flash-Lite (快速)' },
+  { id: 'gemini-3.5-flash-lite', name: 'Gemini 3.5 Flash-Lite (快速)' },
 ];
 
 const ASSET_TYPES = {
@@ -175,7 +175,7 @@ const EconomicCycleDashboard = ({ macroData, advice, macroLoading, onRefresh }) 
   };
 
   return (
-    <div className="bg-gradient-to-b from-[#0b1528] via-[#0d1930] to-[#091224] p-4 sm:p-6 rounded-2xl border border-slate-600/70 shadow-[0_0_30px_rgba(15,23,42,0.85)] relative overflow-hidden">
+    <div className="bg-gradient-to-b from-[#0b1528] via-[#0d1930] to-[#091224] p-3.5 sm:p-6 rounded-2xl border border-slate-600/70 shadow-[0_0_30px_rgba(15,23,42,0.85)] relative overflow-hidden w-full max-w-full">
       {/* 背景微光裝飾 */}
       <div className="absolute -top-24 left-1/2 -translate-x-1/2 w-96 h-32 bg-cyan-500/10 blur-3xl pointer-events-none" />
 
@@ -189,7 +189,7 @@ const EconomicCycleDashboard = ({ macroData, advice, macroLoading, onRefresh }) 
           )}
         </div>
 
-        <h3 className="text-xl sm:text-2xl font-extrabold tracking-wider text-white text-center drop-shadow-[0_2px_10px_rgba(56,189,248,0.25)]">
+        <h3 className="text-lg sm:text-2xl font-extrabold tracking-wider text-white text-center drop-shadow-[0_2px_10px_rgba(56,189,248,0.25)]">
           目前財經景氣指標儀表板
         </h3>
 
@@ -217,13 +217,13 @@ const EconomicCycleDashboard = ({ macroData, advice, macroLoading, onRefresh }) 
           {/* 主體左右分欄 */}
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
             {/* 左側：景氣循環定位四象限雷達圓盤 */}
-            <div className="lg:col-span-6 bg-[#0d1a33]/80 border border-slate-600/60 rounded-xl p-4 sm:p-5 flex flex-col items-center justify-between relative">
+            <div className="lg:col-span-6 bg-[#0d1a33]/80 border border-slate-600/60 rounded-xl p-4 sm:p-5 flex flex-col items-center justify-between relative overflow-hidden min-w-0">
               <div className="text-base sm:text-lg font-bold text-slate-100 tracking-wide mb-2">
                 景氣循環定位
               </div>
 
-              <div className="relative w-full max-w-[340px] aspect-square flex items-center justify-center my-1">
-                <svg viewBox="0 0 320 320" className="w-full h-full overflow-visible">
+              <div className="relative w-full max-w-[240px] sm:max-w-[300px] aspect-square mx-auto flex items-center justify-center my-1 shrink-0">
+                <svg viewBox="0 0 320 320" className="w-full h-full max-w-full max-h-full block">
                   <defs>
                     {/* 四象限漸層 */}
                     <radialGradient id="quad-recovery" cx="50%" cy="50%" r="55%">
@@ -313,28 +313,28 @@ const EconomicCycleDashboard = ({ macroData, advice, macroLoading, onRefresh }) 
                     <circle cx="0" cy="0" r="4" fill="#fbbf24" />
                   </g>
                 </svg>
+              </div>
 
-                {/* 目前位置發光提示膠囊 */}
-                <div className="mt-2 sm:mt-0 sm:absolute sm:bottom-3 sm:right-0">
-                  <div className={`px-3.5 py-1.5 rounded-full border text-xs sm:text-sm font-bold whitespace-nowrap ${pillColorMap[advice.positionTone] || pillColorMap.red}`}>
-                    目前位置：{advice.positionLabel}
-                  </div>
+              {/* 目前位置發光提示膠囊 (置中於圓盤下方，確保手機與電腦版皆不超出框架) */}
+              <div className="mt-3 w-full flex justify-center">
+                <div className={`px-3.5 py-1.5 rounded-full border text-xs sm:text-sm font-bold text-center max-w-full break-words ${pillColorMap[advice.positionTone] || pillColorMap.red}`}>
+                  目前位置：{advice.positionLabel}
                 </div>
               </div>
             </div>
 
             {/* 右側：6 項總經發光警示燈號卡片 (含美元指數 DXY) */}
-            <div className="lg:col-span-6 flex flex-col justify-between gap-2">
+            <div className="lg:col-span-6 flex flex-col justify-between gap-2 min-w-0">
               {advice.cards.map((card, idx) => (
                 <div
                   key={idx}
-                  className="bg-[#0d1a33]/90 hover:bg-[#112242] border border-slate-600/60 hover:border-cyan-400/50 rounded-xl px-3.5 py-2 flex items-center justify-between gap-3 transition-all shadow-sm"
+                  className="bg-[#0d1a33]/90 hover:bg-[#112242] border border-slate-600/60 hover:border-cyan-400/50 rounded-xl px-3 py-2.5 sm:px-3.5 sm:py-2 flex items-center justify-between gap-2 sm:gap-3 transition-all shadow-sm min-w-0"
                 >
-                  <div className="flex items-center gap-3 min-w-0">
+                  <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
                     <SirenBeacon level={card.level} />
                     <div className="min-w-0">
-                      <div className="text-xs font-medium text-slate-300">{card.title}</div>
-                      <div className="text-sm sm:text-base font-extrabold font-mono text-white tracking-tight truncate mt-0.5">
+                      <div className="text-[11px] sm:text-xs font-medium text-slate-300">{card.title}</div>
+                      <div className="text-xs sm:text-base font-extrabold font-mono text-white tracking-tight break-words mt-0.5">
                         {card.mainText}
                         {card.accentText && (
                           <span className={`ml-1.5 ${card.accentColorClass || 'text-amber-300'}`}>
@@ -344,7 +344,7 @@ const EconomicCycleDashboard = ({ macroData, advice, macroLoading, onRefresh }) 
                       </div>
                     </div>
                   </div>
-                  <span className={`text-[11px] sm:text-xs font-semibold px-2.5 py-1 rounded-md whitespace-nowrap shrink-0 self-start sm:self-center ${badgeStyleMap[card.level] || badgeStyleMap.green}`}>
+                  <span className={`text-[10px] sm:text-xs font-semibold px-2 sm:px-2.5 py-1 rounded-md whitespace-nowrap shrink-0 self-center ${badgeStyleMap[card.level] || badgeStyleMap.green}`}>
                     {card.badge}
                   </span>
                 </div>
@@ -353,15 +353,15 @@ const EconomicCycleDashboard = ({ macroData, advice, macroLoading, onRefresh }) 
           </div>
 
           {/* 底部全寬策略提示橫幅 */}
-          <div className="bg-[#0d1a33]/95 border border-slate-500/60 rounded-xl px-4 py-3 text-center shadow-[0_0_15px_rgba(56,189,248,0.12)]">
-            <span className="text-sm sm:text-base font-bold text-slate-100 tracking-wide">
+          <div className="bg-[#0d1a33]/95 border border-slate-500/60 rounded-xl px-3.5 sm:px-4 py-3 text-center shadow-[0_0_15px_rgba(56,189,248,0.12)]">
+            <span className="text-xs sm:text-base font-bold text-slate-100 tracking-wide break-words">
               策略提示：<span className="text-cyan-200">{advice.strategyTip}</span>
             </span>
           </div>
 
           {/* 動態波動度濾網狀態列 (Volatility-Adjusted Sizing) */}
-          <div className={`rounded-xl px-4 py-2.5 border flex flex-col sm:flex-row items-center justify-between gap-2 text-xs sm:text-sm ${volFilter.isHighVol ? 'bg-red-950/50 border-red-500/60 text-red-200 shadow-[0_0_14px_rgba(239,68,68,0.2)]' : 'bg-slate-900/70 border-slate-700/80 text-slate-300'}`}>
-            <div className="flex items-center gap-2 font-semibold">
+          <div className={`rounded-xl px-3.5 sm:px-4 py-2.5 border flex flex-col sm:flex-row items-center justify-between gap-2 text-xs sm:text-sm ${volFilter.isHighVol ? 'bg-red-950/50 border-red-500/60 text-red-200 shadow-[0_0_14px_rgba(239,68,68,0.2)]' : 'bg-slate-900/70 border-slate-700/80 text-slate-300'}`}>
+            <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 font-semibold text-center sm:text-left">
               <span className={`px-2 py-0.5 rounded text-[11px] font-bold ${volFilter.isHighVol ? 'bg-red-500/30 text-red-200 border border-red-400/50 animate-pulse' : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'}`}>
                 {volFilter.isHighVol ? '高波動濾網已啟動 (1.5x)' : '波動度正常 (1.0x)'}
               </span>
@@ -369,7 +369,7 @@ const EconomicCycleDashboard = ({ macroData, advice, macroLoading, onRefresh }) 
                 動態波動度濾網 (門檻 VIX 25)：目前 VIX {volFilter.vixVal !== null ? volFilter.vixVal.toFixed(2) : '--'}
               </span>
             </div>
-            <div className="font-mono text-xs text-slate-200">
+            <div className="font-mono text-xs text-slate-200 text-center sm:text-right">
               金字塔加碼間距：
               <span className={volFilter.isHighVol ? 'text-amber-300 font-bold ml-1' : 'text-cyan-300 font-bold ml-1'}>
                 S1 -{volFilter.adjustedTiers[0]}% / S2 -{volFilter.adjustedTiers[1]}% / S3 -{volFilter.adjustedTiers[2]}%
@@ -782,9 +782,15 @@ const smartFetch = async (targetUrl, returnType = 'json', timeoutMs = 4500, pare
         if (wrapper.status && wrapper.status.http_code >= 400) throw new Error(`HTTP ${wrapper.status.http_code}`);
         if (!wrapper.contents) throw new Error('No contents in wrapper');
         const contentText = wrapper.contents;
+        if (returnType === 'text' && (targetUrl.includes('.csv') || targetUrl.includes('output=csv')) && String(contentText).trim().toLowerCase().startsWith('<')) {
+          throw new Error('Proxy returned HTML instead of CSV');
+        }
         resultData = returnType === 'json' ? (typeof contentText === 'string' ? JSON.parse(contentText) : contentText) : contentText;
       } else {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        if (returnType === 'text' && (targetUrl.includes('.csv') || targetUrl.includes('output=csv')) && text.trim().toLowerCase().startsWith('<')) {
+          throw new Error('Proxy returned HTML instead of CSV');
+        }
         resultData = returnType === 'json' ? JSON.parse(text) : text;
       }
       return resultData; 
@@ -1548,10 +1554,18 @@ const App = () => {
 
   const fetchMacroData = useCallback(async (forceRefresh = false, customGasUrl = '') => {
     const today = getTodayDate();
+    const hasFredData = (d) => !!(d && (d.fedRate || d.usCpiYoY || d.usUnrate || d.spread10Y2Y));
+
+    let lastValid = {};
+    try {
+      lastValid = JSON.parse(localStorage.getItem('alpha_macro_last_valid') || '{}') || {};
+    } catch (e) { lastValid = {}; }
+
     if (!forceRefresh) {
       try {
         const cached = JSON.parse(localStorage.getItem('alpha_macro_data_cache') || 'null');
-        if (cached && cached.cacheDate === today && cached.data) {
+        // 僅當快取包含有效 FRED 資料時才直接使用，避免把網路異常的空資料鎖住一整天
+        if (cached && cached.cacheDate === today && cached.data && hasFredData(cached.data)) {
           setMacroData(cached.data);
           return cached.data;
         }
@@ -1560,19 +1574,26 @@ const App = () => {
 
     setMacroLoading(true);
     try {
+      let gasResult = null;
       const targetGasUrl = (customGasUrl || gasWebAppUrl || localStorage.getItem('gas_webapp_url') || '').trim();
       if (targetGasUrl) {
         try {
           const gasMacroUrl = targetGasUrl + (targetGasUrl.includes('?') ? '&' : '?') + `action=GET_MACRO&_t=${Date.now()}`;
-          const res = await fetch(gasMacroUrl, { method: 'GET', credentials: 'omit', cache: 'no-store' });
+          const res = await fetch(gasMacroUrl, { method: 'GET', credentials: 'omit', cache: 'no-store', redirect: 'follow' });
           if (res.ok) {
             const json = await res.json();
             if (json && json.status === 'success' && json.macro) {
-              setMacroData(json.macro);
-              localStorage.setItem('alpha_macro_data_cache', JSON.stringify({ cacheDate: today, data: json.macro }));
-              console.log('[Macro API] 🟢 已透過 GAS 雲端引擎載入最新總經數據');
-              setMacroLoading(false);
-              return json.macro;
+              gasResult = json.macro;
+              // 若 GAS 已完整取得 4 項 FRED 指標，直接使用並更新快取
+              if (gasResult.fedRate && gasResult.usCpiYoY && gasResult.usUnrate && gasResult.spread10Y2Y) {
+                setMacroData(gasResult);
+                localStorage.setItem('alpha_macro_data_cache', JSON.stringify({ cacheDate: today, data: gasResult }));
+                localStorage.setItem('alpha_macro_last_valid', JSON.stringify(gasResult));
+                console.log('[Macro API] 🟢 已透過 GAS 雲端引擎載入完整總經數據');
+                setMacroLoading(false);
+                return gasResult;
+              }
+              console.log('[Macro API] 🟡 GAS 回傳部分總經數據，前端接手補抓遺失的 FRED 指標...');
             }
           }
         } catch (e) {
@@ -1581,16 +1602,45 @@ const App = () => {
       }
 
       const startYear = new Date().getFullYear() - 2;
+
+      // 專用 FRED CSV 抓取器：不附加干擾參數至 FRED URL、嚴格驗證 CSV 避免 HTML 錯誤頁、多節點輪詢備援
       const fetchFred = async (seriesId, calcYoY = false) => {
+        const cleanFredUrl = `https://fred.stlouisfed.org/graph/fredgraph.csv?id=${encodeURIComponent(seriesId)}&cosd=${startYear}-01-01`;
+        const encoded = encodeURIComponent(cleanFredUrl);
+        const cb = Date.now();
+
+        const proxyList = [
+          { name: 'allorigins-raw', url: `https://api.allorigins.win/raw?url=${encoded}&disableCache=true&_cb=${cb}`, type: 'raw' },
+          { name: 'corsproxy.io', url: `https://corsproxy.io/?url=${encoded}`, type: 'raw' },
+          { name: 'codetabs', url: `https://api.codetabs.com/v1/proxy?quest=${encoded}&_cb=${cb}`, type: 'raw' },
+          { name: 'cors.lol', url: `https://api.cors.lol/?url=${encoded}`, type: 'raw' },
+          { name: 'allorigins-get', url: `https://api.allorigins.win/get?url=${encoded}&disableCache=true&_cb=${cb}`, type: 'wrapper' }
+        ];
+
         try {
-          const csv = await smartFetch(`https://fred.stlouisfed.org/graph/fredgraph.csv?id=${encodeURIComponent(seriesId)}&cosd=${startYear}-01-01`, 'text', 6000);
-          if (!csv || typeof csv !== 'string') return null;
-          const lines = csv.trim().split('\n');
+          const customProxy = localStorage.getItem('custom_proxy_url');
+          if (customProxy && customProxy.trim() !== '') {
+            const pUrl = customProxy.trim();
+            const finalUrl = pUrl.includes('?')
+              ? (pUrl.endsWith('=') ? pUrl + encoded : pUrl + '&url=' + encoded)
+              : pUrl + '?url=' + encoded;
+            proxyList.unshift({ name: '自訂 Proxy', url: finalUrl, type: 'raw' });
+          }
+        } catch (e) {}
+
+        const parseFredCsv = (rawText) => {
+          if (!rawText || typeof rawText !== 'string') return null;
+          const trimmed = rawText.trim();
+          if (!trimmed || trimmed.startsWith('<')) return null;
+          const lines = trimmed.split(/\r?\n/);
+          if (lines.length < 2) return null;
           const valid = [];
           for (let i = 1; i < lines.length; i++) {
             const parts = lines[i].split(',');
             if (parts.length >= 2) {
-              const val = parseFloat(parts[1]);
+              const rawVal = parts[1].trim();
+              if (rawVal === '' || rawVal === '.') continue;
+              const val = parseFloat(rawVal);
               if (!isNaN(val)) valid.push({ date: parts[0].trim(), value: val });
             }
           }
@@ -1602,12 +1652,36 @@ const App = () => {
             return { value: parseFloat(yoy.toFixed(2)), date: latest.date };
           }
           return { value: parseFloat(latest.value.toFixed(2)), date: latest.date };
-        } catch (e) { return null; }
+        };
+
+        for (const proxy of proxyList) {
+          try {
+            const controller = new AbortController();
+            const tid = setTimeout(() => controller.abort(), 10000);
+            const res = await fetch(proxy.url, { method: 'GET', credentials: 'omit', cache: 'no-store', signal: controller.signal });
+            const text = await res.text();
+            clearTimeout(tid);
+            if (!res.ok) continue;
+
+            let csvText = text;
+            if (proxy.type === 'wrapper') {
+              const wrapper = JSON.parse(text);
+              if (wrapper.status && wrapper.status.http_code >= 400) continue;
+              csvText = wrapper.contents || '';
+            }
+
+            const parsed = parseFredCsv(csvText);
+            if (parsed) return parsed;
+          } catch (e) {
+            // 單一節點失敗，自動切換下一個 Proxy 節點
+          }
+        }
+        return null;
       };
 
       const fetchYahooMacro = async (sym) => {
         try {
-          const json = await smartFetch(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(sym)}?interval=1d&range=5d`, 'json', 6000);
+          const json = await smartFetch(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(sym)}?interval=1d&range=5d`, 'json', 7000);
           const meta = json?.chart?.result?.[0]?.meta;
           if (!meta || meta.regularMarketPrice == null) return null;
           const price = parseFloat(meta.regularMarketPrice);
@@ -1617,25 +1691,61 @@ const App = () => {
         } catch (e) { return null; }
       };
 
-      const [fedRate, usCpiYoY, usUnrate, spread10Y2Y, us10Y, vix, dxy, twii] = await Promise.all([
-        fetchFred('FEDFUNDS', false),
-        fetchFred('CPIAUCSL', true),
-        fetchFred('UNRATE', false),
-        fetchFred('T10Y2Y', false),
-        fetchYahooMacro('^TNX'),
-        fetchYahooMacro('^VIX'),
-        fetchYahooMacro('DX-Y.NYB'),
-        fetchYahooMacro('^TWII')
+      // FRED 4 項依序節流抓取（避免手機端公共 Proxy 併發觸發 429 限流），同時並行抓取 Yahoo 4 項
+      const fetchFredAllSequential = async () => {
+        const fedRate = gasResult?.fedRate || await fetchFred('FEDFUNDS', false);
+        if (!gasResult?.usCpiYoY) await delay(200);
+        const usCpiYoY = gasResult?.usCpiYoY || await fetchFred('CPIAUCSL', true);
+        if (!gasResult?.usUnrate) await delay(200);
+        const usUnrate = gasResult?.usUnrate || await fetchFred('UNRATE', false);
+        if (!gasResult?.spread10Y2Y) await delay(200);
+        const spread10Y2Y = gasResult?.spread10Y2Y || await fetchFred('T10Y2Y', false);
+        return { fedRate, usCpiYoY, usUnrate, spread10Y2Y };
+      };
+
+      const [fredRes, yahooRes] = await Promise.all([
+        fetchFredAllSequential(),
+        Promise.all([
+          gasResult?.us10Y ? Promise.resolve(gasResult.us10Y) : fetchYahooMacro('^TNX'),
+          gasResult?.vix ? Promise.resolve(gasResult.vix) : fetchYahooMacro('^VIX'),
+          gasResult?.dxy ? Promise.resolve(gasResult.dxy) : fetchYahooMacro('DX-Y.NYB'),
+          gasResult?.twii ? Promise.resolve(gasResult.twii) : fetchYahooMacro('^TWII')
+        ])
       ]);
 
+      const [us10Y, vix, dxy, twii] = yahooRes;
       const updatedAt = new Intl.DateTimeFormat('sv-SE', {
         timeZone: 'Asia/Taipei', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit'
       }).format(new Date());
 
-      const result = { updatedAt, fedRate, usCpiYoY, usUnrate, spread10Y2Y, us10Y, vix, dxy, twii };
+      // 若本次單項抓取失敗，自動以最近一次成功抓取的有效數值補齊，避免畫面空白
+      const result = {
+        updatedAt,
+        fedRate: fredRes.fedRate || lastValid.fedRate || null,
+        usCpiYoY: fredRes.usCpiYoY || lastValid.usCpiYoY || null,
+        usUnrate: fredRes.usUnrate || lastValid.usUnrate || null,
+        spread10Y2Y: fredRes.spread10Y2Y || lastValid.spread10Y2Y || null,
+        us10Y: us10Y || lastValid.us10Y || null,
+        vix: vix || lastValid.vix || null,
+        dxy: dxy || lastValid.dxy || null,
+        twii: twii || lastValid.twii || null
+      };
+
       setMacroData(result);
-      localStorage.setItem('alpha_macro_data_cache', JSON.stringify({ cacheDate: today, data: result }));
-      console.log('[Macro API] 🟢 已完成全球總經數據更新');
+      // 僅將成功取得的項目寫入 lastValid；且僅在本次至少取得一項 FRED 數據時才標記今日快取完成
+      const nextValid = { ...lastValid };
+      ['fedRate', 'usCpiYoY', 'usUnrate', 'spread10Y2Y', 'us10Y', 'vix', 'dxy', 'twii'].forEach(k => {
+        if (result[k]) nextValid[k] = result[k];
+      });
+      nextValid.updatedAt = updatedAt;
+      localStorage.setItem('alpha_macro_last_valid', JSON.stringify(nextValid));
+
+      if (hasFredData(fredRes)) {
+        localStorage.setItem('alpha_macro_data_cache', JSON.stringify({ cacheDate: today, data: result }));
+        console.log('[Macro API] 🟢 已完成全球總經數據更新 (含 FRED 指標)');
+      } else {
+        console.warn('[Macro API] ⚠️ FRED 指標暫時受限，建議於設定頁填入 GAS 網址以由雲端代抓');
+      }
       return result;
     } catch (e) {
       console.warn('[Macro API] 總經數據更新失敗:', e.message);
@@ -2727,7 +2837,7 @@ ${signalRules}
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex items-center justify-between h-16">
           <div className="flex items-center">
             <div className="bg-blue-600 p-2 rounded-lg"><TrendingUp className="h-6 w-6 text-white" /></div>
-            <span className="ml-3 text-xl font-bold tracking-wider">Alpha 投資戰情室 <span className="text-xs font-mono text-blue-400 bg-blue-950/60 px-2 py-0.5 rounded border border-blue-500/30 ml-1">v56.17</span></span>
+            <span className="ml-3 text-xl font-bold tracking-wider">Alpha 投資戰情室 <span className="text-xs font-mono text-blue-400 bg-blue-950/60 px-2 py-0.5 rounded border border-blue-500/30 ml-1">v56.18</span></span>
             {usdRate !== 1 && <span className="ml-4 text-xs bg-slate-700 px-2 py-1 rounded text-slate-300 flex items-center"><Globe className="w-3 h-3 mr-1"/> USD/TWD: {usdRate.toFixed(2)}</span>}
           </div>
           <div className="flex space-x-4">{['overview', 'history', 'chat', 'holdings', 'config'].map(tab => (<button key={tab} onClick={() => setActiveTab(tab)} className={`px-3 py-2 rounded-md text-sm font-medium transition-colors ${activeTab === tab ? 'bg-slate-900 text-blue-400' : 'text-slate-300 hover:bg-slate-700'}`}>{tab === 'overview' ? '資產總覽' : tab === 'history' ? '歷史走勢' : tab === 'chat' ? 'AI 助理' : tab === 'holdings' ? '持股明細' : '設定'}</button>))}</div>
