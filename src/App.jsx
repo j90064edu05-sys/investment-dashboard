@@ -15,9 +15,9 @@ import {
 } from 'lucide-react';
 
 /**
- * Alpha 投資戰情室 v56.16 (完整整合版)
+ * Alpha 投資戰情室 v56.17 (完整整合版)
  * 
- * [v55.00 ~ v56.16 核心功能總覽]
+ * [v55.00 ~ v56.08 核心功能總覽]
  * 1. AI 模型全面升級：支援 gemini-3.8-flash (預設)、gemini-3.6-flash、gemini-3.5-flash-lite。
  * 2. 台股非交易時段精準校正：假日、週末、早於 09:00 或晚於 13:30 自動對齊最近一次交易日。
  * 3. 支援完整 OHLCV 手動修正歷史 K 線（開、高、低、收、量）。
@@ -56,9 +56,9 @@ const CATEGORY_STYLES = {
 };
 
 const AVAILABLE_MODELS = [
-  { id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash (最新預設)' },
+  { id: 'gemini-3.7-flash', name: 'Gemini 3.7 Flash (最新預設)' },
   { id: 'gemini-3.6-flash', name: 'Gemini 3.6 Flash (穩定版)' },
-  { id: 'gemini-3.5-flash-lite', name: 'Gemini 3.5 Flash-Lite (快速)' },
+  { id: 'gemini-3.7-flash-lite', name: 'Gemini 3.7 Flash-Lite (快速)' },
 ];
 
 const ASSET_TYPES = {
@@ -1405,7 +1405,7 @@ const App = () => {
 
       const timeStr = String(row[timeIdx] || '').trim();
       const rawSig = String(row[sigIdx] || 'HOLD').trim().toUpperCase();
-      const validSignals = ['ADD_ALL', 'ADD_BASIC', 'ADD_BONUS', 'REDUCE', 'HOLD'];
+      const validSignals = ['ADD_ALL', 'ADD_BASIC', 'ADD_BONUS', 'SELL_ALL', 'REDUCE', 'HOLD'];
       const signal = validSignals.find(s => rawSig.includes(s)) || 'HOLD';
       const summary = String(row[sumIdx] || '').trim();
       const detail = String(row[detIdx] || '').trim();
@@ -1997,6 +1997,22 @@ ${macroContextStr}
       let prevClose = prevDay ? prevDay.close : latest.close;
       const truePrevClose = metaPrevCloseOverride ?? etfData?.prevClose;
       if (truePrevClose !== undefined && truePrevClose !== null && !isNaN(truePrevClose)) prevClose = truePrevClose;
+
+      // 計算持倉成本、未實現報酬率、近60日高點回撤與季線狀態 (供出場紀律判斷)
+      const avgCost = assetInfo ? (assetInfo.isUS ? assetInfo.buyPriceRaw : assetInfo.buyPrice) : 0;
+      const unrealizedRoiPct = (avgCost > 0 && currentPrice > 0) ? ((currentPrice - avgCost) / avgCost) * 100 : null;
+      const recent60 = data.slice(-60);
+      const recentPeak60d = recent60.length > 0 ? Math.max(...recent60.map(d => d.high || d.close || 0)) : 0;
+      const drawdown60dPct = (recentPeak60d > 0 && currentPrice > 0) ? ((currentPrice - recentPeak60d) / recentPeak60d) * 100 : 0;
+      const bias20Pct = (latest.MA20 && latest.MA20 > 0) ? ((currentPrice - latest.MA20) / latest.MA20) * 100 : null;
+      const belowMA60 = latest.MA60 != null && latest.MA60 > 0 && currentPrice < latest.MA60;
+      const isCore = classification === 'CORE';
+      const isEmergencyExit = !isCore && ((unrealizedRoiPct !== null && unrealizedRoiPct <= -15 && belowMA60) || (drawdown60dPct <= -20 && belowMA60));
+
+      const holdingContext = `持倉現況：平均成本=${avgCost > 0 ? formatPrice(avgCost) : '無'}、未實現報酬率=${unrealizedRoiPct !== null ? (unrealizedRoiPct >= 0 ? '+' : '') + unrealizedRoiPct.toFixed(2) + '%' : '無'}、近60日高點=${recentPeak60d > 0 ? formatPrice(recentPeak60d) : '無'}(回落${drawdown60dPct.toFixed(2)}%)、月線乖離=${bias20Pct !== null ? (bias20Pct >= 0 ? '+' : '') + bias20Pct.toFixed(2) + '%' : '無'}、季線狀態=${belowMA60 ? '已跌破MA60' : '站穩MA60之上'}。`;
+      const exitRules = isCore
+        ? `【核心資產出場紀律】：原則上僅減碼再平衡、**絕對禁止全數出清 (禁止輸出 SELL_ALL)**。僅當「未實現報酬率>=+30% 且 (RSI>75 或 月線正乖離>+10% 或 總經紅燈過熱)」或「跌破季線MA60且總經衰退」且今日未跌(現價>=昨收)時，才可輸出 REDUCE 部分減碼。`
+        : `【衛星資產出場紀律】：嚴守停利與停損！\n- 減碼 (REDUCE)：獲利>=+20%且高檔轉弱(RSI>75或跌破MA20)，或虧損達-8%~-12%且趨勢轉空時，於今日未跌(現價>=昨收)建議部分減碼。\n- 全數出清 (SELL_ALL)：觸及硬停損(未實現報酬率<=-15%且跌破季線MA60)或波段崩壞(自近60日高點回落<=-20%且跌破MA60)，**可豁免當日下跌禁賣限制**，果斷輸出 SELL_ALL 保命。`;
       
       let keyMetrics = "";
       if (assetType === 'ETF' || assetType === 'BOND_ETF') keyMetrics += `\n- 淨值: ${etfData?.nav ? etfData.nav : '無'}`;
@@ -2005,20 +2021,23 @@ ${macroContextStr}
 
       let dcaStrategy = "";
       let signalRules = "";
+      let allowedSignals = isCore ? "ADD_ALL/ADD_BASIC/ADD_BONUS/REDUCE/HOLD" : "ADD_ALL/ADD_BASIC/ADD_BONUS/REDUCE/SELL_ALL/HOLD";
       let restrictAddAll = false; // 防呆旗標
-      let addOnConstraint = `\n加碼鐵律：當月已加碼 ${addOnCountThisMonth} 次 (上限2次)，當月最高買價 ${maxPriceThisMonth > 0 ? maxPriceThisMonth.toFixed(2) : '無'}。若現價大於當月最高買價，或加碼次數已達2次，絕對禁止加碼(僅能輸出HOLD/REDUCE)。`;
+      let addOnConstraint = `\n加碼鐵律：當月已加碼 ${addOnCountThisMonth} 次 (上限2次)，當月最高買價 ${maxPriceThisMonth > 0 ? maxPriceThisMonth.toFixed(2) : '無'}。若現價大於當月最高買價，或加碼次數已達2次，絕對禁止加碼(僅能輸出HOLD/REDUCE${isCore ? '' : '/SELL_ALL'})。`;
 
       if (isDCA && hasBoughtThisMonth) {
         restrictAddAll = true;
-        dcaStrategy = `3. 【定期定額 (本月已扣款)】：本月已完成基礎買入。目前**僅需**評估是否觸發加碼條件(${ADDON_LABELS[settings.addon]||'無'}, ${ADDON_LABELS[settings.addon2]||'無'})，不再產生基礎扣款訊號。`;
-        signalRules = `【絕對強制規則】本月已完成扣款！\n嚴格限制只能輸出以下三者之一：REDUCE、ADD_BONUS、HOLD。\n**禁止輸出 ADD_ALL 或 ADD_BASIC**（違者判定為重大分析失誤）。`;
+        allowedSignals = isCore ? "ADD_BONUS/REDUCE/HOLD" : "ADD_BONUS/REDUCE/SELL_ALL/HOLD";
+        dcaStrategy = `3. 【定期定額 (本月已扣款)】：本月已完成基礎買入。目前**僅需**評估是否觸發加碼條件(${ADDON_LABELS[settings.addon]||'無'}, ${ADDON_LABELS[settings.addon2]||'無'})或出場條件，不再產生基礎扣款訊號。`;
+        signalRules = `【絕對強制規則】本月已完成扣款！\n嚴格限制只能輸出以下之一：${allowedSignals}。\n**禁止輸出 ADD_ALL 或 ADD_BASIC**（違者判定為重大分析失誤）。`;
       } else if (isDCA) {
         dcaStrategy = `3. 【定期定額 (尋找買點)】：尋找低點扣款。月底強制扣款判斷: ${isLastTradingDay?'是':'否'}。若強制扣款成立，請視為基礎扣款條件成立。`;
-        signalRules = `燈號規則：\n- REDUCE (轉空未跌)\n- ADD_ALL (基礎+加碼皆成立且未漲)\n- ADD_BASIC (僅基礎成立未漲)\n- ADD_BONUS (僅加碼成立未漲)\n- HOLD (其他或遭鐵律阻擋)`;
+        signalRules = `燈號規則：\n${isCore ? '' : '- SELL_ALL (衛星硬停損/破季線崩壞全數出清)\n'}- REDUCE (達減碼標準且未跌)\n- ADD_ALL (基礎+加碼皆成立且未漲)\n- ADD_BASIC (僅基礎成立未漲)\n- ADD_BONUS (僅加碼成立未漲)\n- HOLD (其他或遭鐵律阻擋)`;
       } else {
         restrictAddAll = true;
-        dcaStrategy = `3. 【單筆投入】：純粹依據加碼條件(${ADDON_LABELS[settings.addon]||'無'}, ${ADDON_LABELS[settings.addon2]||'無'})尋找買點。`;
-        signalRules = `【單筆投入規則】\n嚴格限制只能輸出以下三者之一：REDUCE、ADD_BONUS、HOLD。\n**禁止輸出 ADD_ALL 或 ADD_BASIC**。`;
+        allowedSignals = isCore ? "ADD_BONUS/REDUCE/HOLD" : "ADD_BONUS/REDUCE/SELL_ALL/HOLD";
+        dcaStrategy = `3. 【單筆投入】：純粹依據加碼條件(${ADDON_LABELS[settings.addon]||'無'}, ${ADDON_LABELS[settings.addon2]||'無'})與出場紀律尋找買賣點。`;
+        signalRules = `【單筆投入規則】\n嚴格限制只能輸出以下之一：${allowedSignals}。\n**禁止輸出 ADD_ALL 或 ADD_BASIC**。`;
       }
 
       const startDate = data[0]?.date || '未知';
@@ -2040,19 +2059,21 @@ ${macroContextStr}
 計算交易次數、勝率、平均獲利、平均虧損、最大回撤、獲利因子，以及不同市場環境下的績效。
 接著找出策略最有效與失效的情況，並提出下一步可測試、但不過度擬合歷史資料的規則。」
 
-當前最新技術面與總經環境參考：
+當前最新技術面、持倉與總經環境參考：
 最新K線日期:${dataDate} 昨收:${formatPrice(prevClose)} 現價:${formatPrice(currentPrice)}
+${holdingContext}
 數據：${keyMetrics}
 ${macroContextStr}
 ${volFilterPrompt}
+${exitRules}
 指標：MA20=${latest.MA20?formatPrice(latest.MA20):'-'}, MA60=${latest.MA60?formatPrice(latest.MA60):'-'}, KD(${latest.K?formatPrice(latest.K):'-'},${latest.D?formatPrice(latest.D):'-'}), MACD=${latest.OSC?formatPrice(latest.OSC):'-'}, RSI=${latest.RSI6?formatPrice(latest.RSI6):'-'}, 布林下=${latest.BBL?formatPrice(latest.BBL):'-'}
-鐵律：現價>=昨收絕對禁買(HOLD/REDUCE)；現價<昨收絕對禁賣(HOLD/ADD)。${addOnConstraint}
+鐵律：現價>=昨收絕對禁買(HOLD/REDUCE${isCore ? '' : '/SELL_ALL'})；現價<昨收絕對禁賣(HOLD/ADD，衛星觸及硬停損SELL_ALL除外)。${addOnConstraint}
 ${signalRules}
 
 嚴格格式輸出(無Markdown)：
 [SUMMARY] (50字策略回測簡評與當下建議)
 [DETAIL] (詳細回測分析報告)
-[SIGNAL] (僅輸出 ADD_ALL/ADD_BASIC/ADD_BONUS/REDUCE/HOLD 之一)`;
+[SIGNAL] (僅輸出 ${allowedSignals} 之一)`;
       } else {
         prompt = `角色：專業股票研究與技術分析師。深度分析 ${symbol}(${stockName})(${assetType})。
 
@@ -2061,13 +2082,15 @@ ${signalRules}
 【維度 1：技術面、籌碼與操作策略】
 投資定位：${classLabel}。模式：${dcaStrategy}
 最新K線日期:${dataDate} 昨收:${formatPrice(prevClose)} 現價:${formatPrice(currentPrice)}
+${holdingContext}
 數據：${keyMetrics}
 ${macroContextStr}
 ${volFilterPrompt}
+${exitRules}
 指標：MA20=${latest.MA20?formatPrice(latest.MA20):'-'}, MA60=${latest.MA60?formatPrice(latest.MA60):'-'}, KD(${latest.K?formatPrice(latest.K):'-'},${latest.D?formatPrice(latest.D):'-'}), MACD=${latest.OSC?formatPrice(latest.OSC):'-'}, RSI=${latest.RSI6?formatPrice(latest.RSI6):'-'}, 布林下=${latest.BBL?formatPrice(latest.BBL):'-'}
-鐵律：現價>=昨收絕對禁買(HOLD/REDUCE)；現價<昨收絕對禁賣(HOLD/ADD)。${addOnConstraint}
+鐵律：現價>=昨收絕對禁買(HOLD/REDUCE${isCore ? '' : '/SELL_ALL'})；現價<昨收絕對禁賣(HOLD/ADD，衛星觸及硬停損SELL_ALL除外)。${addOnConstraint}
 濾網：1.大波動(MACD綠柱收斂/DIF金叉) 2.小波動(布林下緣) 3.大盤ETF(KD<20) 4.科技ETF(折價/RSI<30) 5.債券ETF(殖利率創高)。
-策略要求：根據技術支撐提供【預估目標價】。
+策略要求：根據技術支撐與持倉成本提供【預估加碼目標價】與【減碼/停損防線價】。
 
 【維度 2：看懂市場正在定價什麼】
 「請以股票研究分析師角度，分析［${symbol} (${stockName}) / ${category}］。
@@ -2089,7 +2112,7 @@ ${signalRules}
 嚴格格式輸出(無Markdown)：
 [SUMMARY] (50字綜合趨勢簡評)
 [DETAIL] (包含上述三大維度的完整詳細分析報告)
-[SIGNAL] (僅輸出 ADD_ALL/ADD_BASIC/ADD_BONUS/REDUCE/HOLD 之一)`;
+[SIGNAL] (僅輸出 ${allowedSignals} 之一)`;
       }
 
       try {
@@ -2101,7 +2124,7 @@ ${signalRules}
             const { text, model } = await callGeminiWithFallback(prompt, 0.5, signal);
             const summaryMatch = text.match(/\[SUMMARY\]\s*([\s\S]*?)\s*(?=\[DETAIL\]|$)/i);
             const detailMatch = text.match(/\[DETAIL\]\s*([\s\S]*?)\s*(?=\[SIGNAL\]|$)/i);
-            const signalMatch = text.match(/\[SIGNAL\]\s*[:：\-]?\s*(ADD_ALL|ADD_BASIC|ADD_BONUS|REDUCE|HOLD)/i);
+            const signalMatch = text.match(/\[SIGNAL\]\s*[:：\-]?\s*(ADD_ALL|ADD_BASIC|ADD_BONUS|SELL_ALL|REDUCE|HOLD)/i);
             results.push({ summary: summaryMatch ? String(summaryMatch[1]).trim().replace(/[`*#]/g, '').replace(/\n/g, ' ') : "分析完成", detail: detailMatch ? String(detailMatch[1]).trim() : String(text), signal: signalMatch ? String(signalMatch[1]).toUpperCase() : 'HOLD', model });
           } catch (e) {
             console.warn(`Vote ${i} failed:`, e);
@@ -2126,10 +2149,29 @@ ${signalRules}
         const finalResult = results.find(r => r.signal === majoritySignal) || results[0];
         
         const blockAddByPrice = currentPrice >= prevClose;
+        const blockReduceByPrice = currentPrice < prevClose;
         const blockAddByRule = (addOnCountThisMonth >= 2) || (maxPriceThisMonth > 0 && currentPrice > maxPriceThisMonth);
 
-        // 【系統防呆】強制攔截違反鐵律的加碼 (直接凌駕於 AI 判斷之上)
-        if (blockAddByPrice && finalResult.signal.includes('ADD')) {
+        // 【系統防呆與出場風控護欄】直接凌駕於 AI 判斷之上
+        if (isEmergencyExit) {
+            finalResult.signal = 'SELL_ALL';
+            finalResult.summary = `【系統風控強制出清】衛星資產觸及硬停損防線(報酬${unrealizedRoiPct !== null ? unrealizedRoiPct.toFixed(1) + '%' : '--'}/高點回落${drawdown60dPct.toFixed(1)}%且破季線)，強制建議全數出清！ ` + finalResult.summary;
+            majoritySignal = 'SELL_ALL';
+        } else if (isCore && finalResult.signal === 'SELL_ALL') {
+            if (blockReduceByPrice) {
+                finalResult.signal = 'HOLD';
+                finalResult.summary = "【系統防呆攔截】核心資產不出清且現價低於昨收，暫緩減碼觀望。 " + finalResult.summary;
+                majoritySignal = 'HOLD';
+            } else {
+                finalResult.signal = 'REDUCE';
+                finalResult.summary = "【系統防呆修正】核心資產原則上不出清，降級為部分減碼。 " + finalResult.summary;
+                majoritySignal = 'REDUCE';
+            }
+        } else if (blockReduceByPrice && (finalResult.signal === 'REDUCE' || finalResult.signal === 'SELL_ALL')) {
+            finalResult.signal = 'HOLD';
+            finalResult.summary = "【系統防呆攔截】現價低於昨收且未達硬停損，遵守不殺低原則暫緩賣出。 " + finalResult.summary;
+            majoritySignal = 'HOLD';
+        } else if (blockAddByPrice && finalResult.signal.includes('ADD')) {
             finalResult.signal = 'HOLD';
             finalResult.summary = "【系統防呆攔截】現價未低於昨收，強制禁買觀望。 " + finalResult.summary;
             majoritySignal = 'HOLD';
@@ -2685,7 +2727,7 @@ ${signalRules}
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex items-center justify-between h-16">
           <div className="flex items-center">
             <div className="bg-blue-600 p-2 rounded-lg"><TrendingUp className="h-6 w-6 text-white" /></div>
-            <span className="ml-3 text-xl font-bold tracking-wider">Alpha 投資戰情室 <span className="text-xs font-mono text-blue-400 bg-blue-950/60 px-2 py-0.5 rounded border border-blue-500/30 ml-1">v56.16</span></span>
+            <span className="ml-3 text-xl font-bold tracking-wider">Alpha 投資戰情室 <span className="text-xs font-mono text-blue-400 bg-blue-950/60 px-2 py-0.5 rounded border border-blue-500/30 ml-1">v56.17</span></span>
             {usdRate !== 1 && <span className="ml-4 text-xs bg-slate-700 px-2 py-1 rounded text-slate-300 flex items-center"><Globe className="w-3 h-3 mr-1"/> USD/TWD: {usdRate.toFixed(2)}</span>}
           </div>
           <div className="flex space-x-4">{['overview', 'history', 'chat', 'holdings', 'config'].map(tab => (<button key={tab} onClick={() => setActiveTab(tab)} className={`px-3 py-2 rounded-md text-sm font-medium transition-colors ${activeTab === tab ? 'bg-slate-900 text-blue-400' : 'text-slate-300 hover:bg-slate-700'}`}>{tab === 'overview' ? '資產總覽' : tab === 'history' ? '歷史走勢' : tab === 'chat' ? 'AI 助理' : tab === 'holdings' ? '持股明細' : '設定'}</button>))}</div>
@@ -3295,6 +3337,7 @@ ${signalRules}
                           const displayedSignal = aiAnalysisType === 'STRATEGY_BACKTEST' ? aiSignals[`${selectedHistorySymbol}_BACKTEST`] : aiSignals[selectedHistorySymbol];
                           return (
                             <>
+                              {displayedSignal === 'SELL_ALL' && (<div className="flex items-center lg:ml-3 bg-rose-950/80 px-2.5 py-1 rounded border border-rose-500 shadow-[0_0_10px_rgba(244,63,94,0.4)]"><div className="w-2 h-2 rounded-full bg-rose-500 animate-ping mr-2" /><span className="text-xs text-rose-300 font-extrabold">建議全數出清</span></div>)}
                               {displayedSignal === 'REDUCE' && (<div className="flex items-center lg:ml-3 bg-red-900/30 px-2 py-1 rounded border border-red-500/30"><div className="w-2 h-2 rounded-full bg-red-500 animate-pulse mr-2" /><span className="text-xs text-red-400 font-bold">建議減少持股</span></div>)}
                               {displayedSignal === 'ADD_ALL' && (<div className="flex items-center lg:ml-3 bg-green-900/30 px-2 py-1 rounded border border-green-500/30"><div className="w-2 h-2 rounded-full bg-green-500 animate-pulse mr-2" /><span className="text-xs text-green-400 font-bold">建議基礎及加碼投資</span></div>)}
                               {displayedSignal === 'ADD_BASIC' && (<div className="flex items-center lg:ml-3 bg-green-900/30 px-2 py-1 rounded border border-green-500/30"><div className="w-2 h-2 rounded-full bg-green-500 animate-pulse mr-2" /><span className="text-xs text-green-400 font-bold">建議基礎投資</span></div>)}
@@ -3467,6 +3510,7 @@ ${signalRules}
                       <div>
                         <div className="flex items-center space-x-2">
                           {signal?.includes('ADD') && <div className="w-2 h-2 rounded-full bg-green-500 animate-pulse mr-1" />}
+                          {signal === 'SELL_ALL' && <div className="w-2.5 h-2.5 rounded-full bg-rose-500 animate-ping mr-1" title="AI建議: 全數出清" />}
                           {signal === 'REDUCE' && <div className="w-2 h-2 rounded-full bg-red-500 animate-pulse mr-1" />}
                           {signal === 'HOLD' && <div className="w-2 h-2 rounded-full bg-yellow-500 animate-pulse mr-1" />}
                           <span className="text-lg font-bold text-white">{String(row['標的'])}</span>
@@ -3533,6 +3577,7 @@ ${signalRules}
                           <td className="px-6 py-4 whitespace-nowrap text-left">
                             <div className="text-sm text-white font-medium flex items-center">
                               {signal?.includes('ADD') && <div className="w-2 h-2 rounded-full bg-green-500 animate-pulse mr-2" title="AI建議: 加碼" />}
+                              {signal === 'SELL_ALL' && <div className="w-2.5 h-2.5 rounded-full bg-rose-500 animate-ping mr-2" title="AI建議: 全數出清" />}
                               {signal === 'REDUCE' && <div className="w-2 h-2 rounded-full bg-red-500 animate-pulse mr-2" title="AI建議: 減碼" />}
                               {signal === 'HOLD' && <div className="w-2 h-2 rounded-full bg-yellow-500 animate-pulse mr-2" title="AI建議: 觀望" />}
                               {String(row['標的'])}{row.isRealData ? <Wifi className="w-3 h-3 ml-1 text-green-500" /> : row['類別'] !== '定存' && <WifiOff className="w-3 h-3 ml-1 text-slate-600" />}
