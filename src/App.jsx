@@ -17,14 +17,14 @@ import {
 /**
  * Alpha 投資戰情室 v56.18 (完整整合版)
  * 
- * [v55.00 ~ v56.08 核心功能總覽]
- * 1. AI 模型全面升級：支援 gemini-3.8-flash (預設)、gemini-3.6-flash、gemini-3.5-flash-lite。
+ * [核心功能總覽]
+ * 1. AI 模型全面升級：支援 gemini-3.8-flash (預設)、gemini-3.6-flash與gemini-3.5-flash-lite。
  * 2. 台股非交易時段精準校正：假日、週末、早於 09:00 或晚於 13:30 自動對齊最近一次交易日。
- * 3. 支援完整 OHLCV 手動修正歷史 K 線（開、高、低、收、量）。
+ * 3. 支援完整 OHLCV 手動修正歷史 K 線（開、高、低、收、量），並包含 MA5/MA20/MA60/MA120/MA240 均線與完整圖例。
  * 4. 歷史走勢 AI 分析雙模式：「綜合趨勢分析」與「回測交易策略」。
- * 5. 獨立：將「回測交易策略」分離，不與「綜合趨勢分析」混用快取，且回測不執行雲端同步。
+ * 5. 總經 API 串接與四象限景氣儀表板（含 DXY、VIX 25 動態波動度濾網、高利率破季線凍結加碼與階梯式移動鎖利）。
  * 6. 雲端同步 POST：完全採用 URLSearchParams 表單格式提交，徹底解決 CORS 阻擋。
- * 7. 自動排程器整合：內建網頁端 08:30 與 12:00 自動背景批次 AI 分析功能。
+ * 7. 自動排程器整合：內建網頁端 08:30 與 12:00 自動背景批次 AI 分析功能（可自由開關）。
  */
 
 const DEMO_DATA = [
@@ -58,7 +58,7 @@ const CATEGORY_STYLES = {
 const AVAILABLE_MODELS = [
   { id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash (最新預設)' },
   { id: 'gemini-3.6-flash', name: 'Gemini 3.6 Flash (穩定版)' },
-  { id: 'gemini-3.5-flash-lite', name: 'Gemini 3.5 Flash-Lite (快速)' },
+  { id: 'gemini-3.5-flash-lite', name: 'Gemini 3.5 Flash-Lite (快速)' }
 ];
 
 const ASSET_TYPES = {
@@ -117,7 +117,6 @@ const SirenBeacon = ({ level = 'green' }) => {
         style={{ backgroundColor: palette.glow }}
       />
       <svg viewBox="0 0 40 40" className="w-10 h-10 relative z-10 overflow-visible">
-        {/* 放射光束 */}
         <g stroke={palette.light} strokeWidth="1.8" strokeLinecap="round" opacity="0.9">
           <line x1="20" y1="3" x2="20" y2="7" />
           <line x1="8" y1="9" x2="11" y2="12" />
@@ -125,14 +124,12 @@ const SirenBeacon = ({ level = 'green' }) => {
           <line x1="5" y1="20" x2="9" y2="20" />
           <line x1="35" y1="20" x2="31" y2="20" />
         </g>
-        {/* 燈罩 */}
         <path
           d="M 13 27 L 13 18 A 7 7 0 0 1 27 18 L 27 27 Z"
           fill={palette.main}
           stroke={palette.light}
           strokeWidth="1.2"
         />
-        {/* 內部高光 */}
         <path
           d="M 16 24 L 16 18.5 A 4 4 0 0 1 20 14.5"
           fill="none"
@@ -141,7 +138,6 @@ const SirenBeacon = ({ level = 'green' }) => {
           strokeLinecap="round"
           opacity="0.7"
         />
-        {/* 底座 */}
         <rect x="10" y="27" width="20" height="4" rx="1.5" fill="#1e293b" stroke={palette.main} strokeWidth="1.2" />
       </svg>
     </div>
@@ -158,81 +154,137 @@ const getVolatilityFilter = (m) => {
   return { vixVal, isHighVol, multiplier, adjustedTiers };
 };
 
-// 參考圖示設計的「目前財經景氣指標儀表板」
+// 日期補零正規化 (YYYY-MM-DD)
+const normalizeDateStr = (raw) => {
+  if (!raw) return '';
+  const parts = String(raw).trim().split(/[\/\-]/);
+  if (parts.length >= 3) {
+    return `${parts[0]}-${parts[1].padStart(2, '0')}-${parts[2].substring(0, 2).padStart(2, '0')}`;
+  }
+  return String(raw).trim().replace(/\//g, '-');
+};
+
+// 統一計算個股風控：高利率凍結加碼、高利率縮窄硬停損 (-12%/-15%)、階梯式移動鎖利 (+35%啟動 / -12%減碼50% / -18%出清)
+const evaluatePositionRiskControls = ({ currentPrice, avgCost, ma60, chartData = [], earliestBuyDate = null, us10YVal = null, isCore = true }) => {
+  const parsed10Y = (us10YVal !== null && us10YVal !== undefined && !isNaN(Number(us10YVal))) ? Number(us10YVal) : null;
+  const isHighRateEnv = parsed10Y !== null && parsed10Y > 4.5;
+  const hardStopThreshold = isHighRateEnv ? -12 : -15;
+  const belowMA60 = ma60 != null && ma60 > 0 && currentPrice > 0 && currentPrice < ma60;
+  const isAddOnFrozen = isHighRateEnv && belowMA60;
+
+  const unrealizedRoiPct = (avgCost > 0 && currentPrice > 0) ? ((currentPrice - avgCost) / avgCost) * 100 : null;
+
+  const recent60 = chartData.slice(-60);
+  const recentPeak60d = recent60.length > 0 ? Math.max(...recent60.map(d => d.high || d.close || 0), currentPrice || 0) : (currentPrice || 0);
+  const drawdown60dPct = (recentPeak60d > 0 && currentPrice > 0) ? ((currentPrice - recentPeak60d) / recentPeak60d) * 100 : 0;
+
+  let waveCandles = chartData;
+  if (earliestBuyDate && chartData.length > 0) {
+    const filtered = chartData.filter(d => d.date && d.date >= earliestBuyDate);
+    if (filtered.length > 0) waveCandles = filtered;
+  }
+  const wavePeakPrice = waveCandles.length > 0
+    ? Math.max(...waveCandles.map(d => d.high || d.close || 0), currentPrice || 0)
+    : (currentPrice || 0);
+  const peakRoiPct = (avgCost > 0 && wavePeakPrice > 0) ? ((wavePeakPrice - avgCost) / avgCost) * 100 : null;
+  const waveDrawdownPct = (wavePeakPrice > 0 && currentPrice > 0) ? ((currentPrice - wavePeakPrice) / wavePeakPrice) * 100 : 0;
+
+  // 階梯式移動鎖利 (Trailing Stop)
+  const isTrailingStopArmed = peakRoiPct !== null && peakRoiPct >= 35;
+  const trailingArmPrice = avgCost > 0 ? avgCost * 1.35 : 0;
+  const trailingReducePrice = wavePeakPrice > 0 ? wavePeakPrice * 0.88 : 0;
+  const trailingExitAllPrice = wavePeakPrice > 0 ? wavePeakPrice * 0.82 : 0;
+  const isTrailingStopExitAll = isTrailingStopArmed && waveDrawdownPct <= -18;
+  const isTrailingStopReduce50 = isTrailingStopArmed && !isTrailingStopExitAll && waveDrawdownPct <= -12;
+
+  // 衛星資產硬停損防線 (高利率縮窄至 -12%，常態 -15%)
+  const isEmergencyExit = !isCore && ((unrealizedRoiPct !== null && unrealizedRoiPct <= hardStopThreshold && belowMA60) || (drawdown60dPct <= -20 && belowMA60));
+
+  return {
+    us10YVal: parsed10Y,
+    isHighRateEnv,
+    hardStopThreshold,
+    belowMA60,
+    isAddOnFrozen,
+    unrealizedRoiPct,
+    recentPeak60d,
+    drawdown60dPct,
+    wavePeakPrice,
+    peakRoiPct,
+    waveDrawdownPct,
+    isTrailingStopArmed,
+    trailingArmPrice,
+    trailingReducePrice,
+    trailingExitAllPrice,
+    isTrailingStopReduce50,
+    isTrailingStopExitAll,
+    isEmergencyExit
+  };
+};
+
+// 目前財經景氣指標儀表板
 const EconomicCycleDashboard = ({ macroData, advice, macroLoading, onRefresh }) => {
   const angle = advice.cycleAngle ?? 62;
   const volFilter = getVolatilityFilter(macroData);
-  const badgeStyleMap = {
-    red: 'bg-red-950/80 text-red-300 border border-red-500/50',
-    yellow: 'bg-amber-950/80 text-amber-300 border border-amber-500/50',
-    green: 'bg-emerald-950/80 text-emerald-300 border border-emerald-500/50'
-  };
+  const us10YVal = macroData?.us10Y?.value != null ? Number(macroData.us10Y.value) : null;
+  const isHighRateEnv = us10YVal !== null && us10YVal > 4.5;
+
   const pillColorMap = {
-    red: 'border-red-500/80 bg-red-950/90 text-red-100 shadow-[0_0_16px_rgba(239,68,68,0.45)]',
-    yellow: 'border-amber-400/80 bg-amber-950/90 text-amber-100 shadow-[0_0_16px_rgba(245,158,11,0.45)]',
-    green: 'border-emerald-400/80 bg-emerald-950/90 text-emerald-100 shadow-[0_0_16px_rgba(34,197,94,0.45)]',
-    purple: 'border-purple-400/80 bg-purple-950/90 text-purple-100 shadow-[0_0_16px_rgba(168,85,247,0.45)]'
+    red: 'bg-red-950/90 border-red-500/80 text-red-200 shadow-[0_0_16px_rgba(239,68,68,0.45)]',
+    yellow: 'bg-amber-950/90 border-amber-400/80 text-amber-200 shadow-[0_0_16px_rgba(245,158,11,0.45)]',
+    green: 'bg-emerald-950/90 border-emerald-400/80 text-emerald-200 shadow-[0_0_16px_rgba(34,197,94,0.45)]',
+    purple: 'bg-purple-950/90 border-purple-400/80 text-purple-200 shadow-[0_0_16px_rgba(168,85,247,0.45)]'
+  };
+
+  const badgeStyleMap = {
+    red: 'bg-red-950/90 text-red-300 border border-red-500/50',
+    yellow: 'bg-amber-950/90 text-amber-300 border border-amber-500/50',
+    green: 'bg-emerald-950/90 text-emerald-300 border border-emerald-500/50'
   };
 
   return (
-    <div className="bg-gradient-to-b from-[#0b1528] via-[#0d1930] to-[#091224] p-3.5 sm:p-6 rounded-2xl border border-slate-600/70 shadow-[0_0_30px_rgba(15,23,42,0.85)] relative overflow-hidden w-full max-w-full">
-      {/* 背景微光裝飾 */}
-      <div className="absolute -top-24 left-1/2 -translate-x-1/2 w-96 h-32 bg-cyan-500/10 blur-3xl pointer-events-none" />
-
-      {/* 頂部標題與控制列 */}
-      <div className="relative flex flex-col sm:flex-row items-center justify-between gap-3 mb-5 pb-3 border-b border-slate-700/60">
-        <div className="hidden sm:flex items-center gap-2 text-xs text-slate-400 min-w-[150px]">
-          {macroData?.twii && (
-            <span className="bg-slate-900/80 border border-slate-700 px-2.5 py-1 rounded-md font-mono text-slate-300">
-              加權 {macroData.twii.value.toLocaleString()}
-            </span>
-          )}
+    <div className="bg-gradient-to-b from-[#0a1326] via-[#0d1933] to-[#081020] p-4 sm:p-6 rounded-2xl border border-slate-700/80 shadow-2xl relative overflow-hidden">
+      <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 mb-5 border-b border-slate-700/70 pb-3">
+        <div>
+          <h3 className="text-lg sm:text-2xl font-extrabold text-white tracking-wider flex items-center gap-2">
+            <Globe className="w-6 h-6 text-cyan-400" />
+            目前財經景氣指標儀表板
+          </h3>
+          <p className="text-xs text-slate-400 mt-1">
+            台股加權：{macroData?.twii?.value ? macroData.twii.value.toLocaleString() : '--'}
+            {macroData?.updatedAt ? ` ｜ 更新時間：${macroData.updatedAt}` : ''}
+          </p>
         </div>
-
-        <h3 className="text-lg sm:text-2xl font-extrabold tracking-wider text-white text-center drop-shadow-[0_2px_10px_rgba(56,189,248,0.25)]">
-          目前財經景氣指標儀表板
-        </h3>
-
-        <div className="flex items-center gap-2 sm:min-w-[150px] justify-end">
-          {macroData?.updatedAt && (
-            <span className="text-[11px] text-slate-400 font-mono hidden md:inline">{macroData.updatedAt}</span>
-          )}
-          <button
-            onClick={onRefresh}
-            disabled={macroLoading}
-            className="text-xs flex items-center px-3 py-1.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-cyan-300 border border-slate-600/80 transition-colors disabled:opacity-50"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 mr-1.5 ${macroLoading ? 'animate-spin' : ''}`} />
-            {macroLoading ? '更新中...' : '更新總經'}
-          </button>
-        </div>
+        <button
+          onClick={onRefresh}
+          disabled={macroLoading}
+          className="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-cyan-950/70 hover:bg-cyan-900 text-cyan-200 border border-cyan-500/40 flex items-center gap-1.5 transition-colors disabled:opacity-50"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${macroLoading ? 'animate-spin' : ''}`} />
+          {macroLoading ? '更新中...' : '更新總經'}
+        </button>
       </div>
 
-      {macroLoading && !macroData ? (
-        <div className="flex items-center justify-center py-14 text-slate-400 text-sm">
-          <Loader2 className="w-5 h-5 animate-spin mr-2 text-cyan-400" /> 正在串接 FRED 與市場總經 API...
+      {!macroData && macroLoading ? (
+        <div className="flex items-center justify-center py-12 text-slate-400 text-sm">
+          <Loader2 className="w-5 h-5 animate-spin mr-2 text-cyan-400" />
+          正在載入全球總體經濟與景氣指標...
         </div>
       ) : (
         <div className="space-y-4">
-          {/* 主體左右分欄 */}
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
-            {/* 左側：景氣循環定位四象限雷達圓盤 */}
-            <div className="lg:col-span-6 bg-[#0d1a33]/80 border border-slate-600/60 rounded-xl p-4 sm:p-5 flex flex-col items-center justify-between relative overflow-hidden min-w-0">
-              <div className="text-base sm:text-lg font-bold text-slate-100 tracking-wide mb-2">
-                景氣循環定位
-              </div>
-
-              <div className="relative w-full max-w-[240px] sm:max-w-[300px] aspect-square mx-auto flex items-center justify-center my-1 shrink-0">
-                <svg viewBox="0 0 320 320" className="w-full h-full max-w-full max-h-full block">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-6 items-center">
+            <div className="lg:col-span-6 flex flex-col items-center justify-center bg-[#0d1a33]/80 border border-slate-600/50 rounded-xl p-4 sm:p-5 overflow-hidden">
+              <div className="text-sm sm:text-base font-bold text-slate-200 mb-2 tracking-wider">景氣循環定位</div>
+              <div className="w-full max-w-[240px] sm:max-w-[290px] aspect-square flex items-center justify-center">
+                <svg viewBox="0 0 320 320" className="w-full h-full">
                   <defs>
-                    {/* 四象限漸層 */}
                     <radialGradient id="quad-recovery" cx="50%" cy="50%" r="55%">
-                      <stop offset="0%" stopColor="#1e3a34" stopOpacity="0.35" />
-                      <stop offset="85%" stopColor="#4ade80" stopOpacity="0.65" />
-                      <stop offset="100%" stopColor="#86efac" stopOpacity="0.9" />
+                      <stop offset="0%" stopColor="#143326" stopOpacity="0.35" />
+                      <stop offset="85%" stopColor="#22c55e" stopOpacity="0.7" />
+                      <stop offset="100%" stopColor="#86efac" stopOpacity="0.95" />
                     </radialGradient>
                     <radialGradient id="quad-expansion" cx="50%" cy="50%" r="55%">
-                      <stop offset="0%" stopColor="#3b2f14" stopOpacity="0.35" />
+                      <stop offset="0%" stopColor="#382811" stopOpacity="0.35" />
                       <stop offset="85%" stopColor="#f59e0b" stopOpacity="0.7" />
                       <stop offset="100%" stopColor="#fcd34d" stopOpacity="0.95" />
                     </radialGradient>
@@ -255,11 +307,9 @@ const EconomicCycleDashboard = ({ macroData, advice, macroLoading, onRefresh }) 
                     </filter>
                   </defs>
 
-                  {/* 外層雙圈裝飾環 */}
                   <circle cx="160" cy="160" r="142" fill="none" stroke="#38bdf8" strokeWidth="1" opacity="0.2" />
                   <circle cx="160" cy="160" r="134" fill="none" stroke="#64748b" strokeWidth="1.5" opacity="0.45" />
 
-                  {/* 左上象限：復甦期 */}
                   <path
                     d="M 160 160 L 160 32 A 128 128 0 0 0 32 160 Z"
                     fill="url(#quad-recovery)"
@@ -267,7 +317,6 @@ const EconomicCycleDashboard = ({ macroData, advice, macroLoading, onRefresh }) 
                     strokeWidth={advice.cyclePhase === 'RECOVERY' ? 2.5 : 1}
                     opacity={advice.cyclePhase === 'RECOVERY' ? 1 : 0.8}
                   />
-                  {/* 右上象限：繁榮期 */}
                   <path
                     d="M 160 160 L 160 32 A 128 128 0 0 1 288 160 Z"
                     fill="url(#quad-expansion)"
@@ -275,7 +324,6 @@ const EconomicCycleDashboard = ({ macroData, advice, macroLoading, onRefresh }) 
                     strokeWidth={advice.cyclePhase === 'EXPANSION' ? 2.5 : 1}
                     opacity={advice.cyclePhase === 'EXPANSION' ? 1 : 0.8}
                   />
-                  {/* 右下象限：衰退期 */}
                   <path
                     d="M 160 160 L 288 160 A 128 128 0 0 1 160 288 Z"
                     fill="url(#quad-recession)"
@@ -283,7 +331,6 @@ const EconomicCycleDashboard = ({ macroData, advice, macroLoading, onRefresh }) 
                     strokeWidth={advice.cyclePhase === 'RECESSION' ? 2.5 : 1}
                     opacity={advice.cyclePhase === 'RECESSION' ? 1 : 0.8}
                   />
-                  {/* 左下象限：蕭條期 */}
                   <path
                     d="M 160 160 L 160 288 A 128 128 0 0 1 32 160 Z"
                     fill="url(#quad-depression)"
@@ -292,17 +339,14 @@ const EconomicCycleDashboard = ({ macroData, advice, macroLoading, onRefresh }) 
                     opacity={advice.cyclePhase === 'DEPRESSION' ? 1 : 0.8}
                   />
 
-                  {/* 十字分隔線 */}
                   <line x1="160" y1="32" x2="160" y2="288" stroke="#cbd5e1" strokeWidth="1.2" opacity="0.6" />
                   <line x1="32" y1="160" x2="288" y2="160" stroke="#cbd5e1" strokeWidth="1.2" opacity="0.6" />
 
-                  {/* 象限文字 */}
                   <text x="104" y="112" textAnchor="middle" fill="#ffffff" fontSize="19" fontWeight="700" style={{ textShadow: '0 2px 6px rgba(0,0,0,0.85)' }}>復甦期</text>
                   <text x="216" y="112" textAnchor="middle" fill="#ffffff" fontSize="19" fontWeight="700" style={{ textShadow: '0 2px 6px rgba(0,0,0,0.85)' }}>繁榮期</text>
                   <text x="104" y="218" textAnchor="middle" fill="#ffffff" fontSize="19" fontWeight="700" style={{ textShadow: '0 2px 6px rgba(0,0,0,0.85)' }}>蕭條期</text>
                   <text x="216" y="218" textAnchor="middle" fill="#ffffff" fontSize="19" fontWeight="700" style={{ textShadow: '0 2px 6px rgba(0,0,0,0.85)' }}>衰退期</text>
 
-                  {/* 動態發光指針 (0度朝12點鐘方向，順時針旋轉) */}
                   <g
                     transform={`translate(160, 160) rotate(${angle})`}
                     filter="url(#needle-glow)"
@@ -315,7 +359,6 @@ const EconomicCycleDashboard = ({ macroData, advice, macroLoading, onRefresh }) 
                 </svg>
               </div>
 
-              {/* 目前位置發光提示膠囊 (置中於圓盤下方，確保手機與電腦版皆不超出框架) */}
               <div className="mt-3 w-full flex justify-center">
                 <div className={`px-3.5 py-1.5 rounded-full border text-xs sm:text-sm font-bold text-center max-w-full break-words ${pillColorMap[advice.positionTone] || pillColorMap.red}`}>
                   目前位置：{advice.positionLabel}
@@ -323,7 +366,6 @@ const EconomicCycleDashboard = ({ macroData, advice, macroLoading, onRefresh }) 
               </div>
             </div>
 
-            {/* 右側：6 項總經發光警示燈號卡片 (含美元指數 DXY) */}
             <div className="lg:col-span-6 flex flex-col justify-between gap-2 min-w-0">
               {advice.cards.map((card, idx) => (
                 <div
@@ -352,14 +394,12 @@ const EconomicCycleDashboard = ({ macroData, advice, macroLoading, onRefresh }) 
             </div>
           </div>
 
-          {/* 底部全寬策略提示橫幅 */}
           <div className="bg-[#0d1a33]/95 border border-slate-500/60 rounded-xl px-3.5 sm:px-4 py-3 text-center shadow-[0_0_15px_rgba(56,189,248,0.12)]">
             <span className="text-xs sm:text-base font-bold text-slate-100 tracking-wide break-words">
               策略提示：<span className="text-cyan-200">{advice.strategyTip}</span>
             </span>
           </div>
 
-          {/* 動態波動度濾網狀態列 (Volatility-Adjusted Sizing) */}
           <div className={`rounded-xl px-3.5 sm:px-4 py-2.5 border flex flex-col sm:flex-row items-center justify-between gap-2 text-xs sm:text-sm ${volFilter.isHighVol ? 'bg-red-950/50 border-red-500/60 text-red-200 shadow-[0_0_14px_rgba(239,68,68,0.2)]' : 'bg-slate-900/70 border-slate-700/80 text-slate-300'}`}>
             <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 font-semibold text-center sm:text-left">
               <span className={`px-2 py-0.5 rounded text-[11px] font-bold ${volFilter.isHighVol ? 'bg-red-500/30 text-red-200 border border-red-400/50 animate-pulse' : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'}`}>
@@ -375,6 +415,24 @@ const EconomicCycleDashboard = ({ macroData, advice, macroLoading, onRefresh }) 
                 S1 -{volFilter.adjustedTiers[0]}% / S2 -{volFilter.adjustedTiers[1]}% / S3 -{volFilter.adjustedTiers[2]}%
               </span>
               {volFilter.isHighVol && <span className="text-red-300 ml-1.5">(防恐慌過早打滿)</span>}
+            </div>
+          </div>
+
+          <div className={`rounded-xl px-3.5 sm:px-4 py-2.5 border flex flex-col sm:flex-row items-center justify-between gap-2 text-xs sm:text-sm ${isHighRateEnv ? 'bg-amber-950/40 border-amber-500/60 text-amber-200 shadow-[0_0_14px_rgba(245,158,11,0.18)]' : 'bg-slate-900/70 border-slate-700/80 text-slate-300'}`}>
+            <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 font-semibold text-center sm:text-left">
+              <span className={`px-2 py-0.5 rounded text-[11px] font-bold ${isHighRateEnv ? 'bg-amber-500/30 text-amber-200 border border-amber-400/50 animate-pulse' : 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'}`}>
+                {isHighRateEnv ? '高利率風控啟動 (10Y > 4.5%)' : '利率風控常態'}
+              </span>
+              <span>
+                10Y美債 {us10YVal !== null ? `${us10YVal.toFixed(2)}%` : '--'}｜衛星硬停損：<b className={isHighRateEnv ? 'text-rose-300' : 'text-slate-100'}>{isHighRateEnv ? '-12%' : '-15%'}</b>
+              </span>
+            </div>
+            <div className="text-[11px] sm:text-xs text-slate-200 text-center sm:text-right">
+              {isHighRateEnv ? (
+                <span className="text-amber-300 font-semibold">跌破 MA60 標的全面凍結加碼1/2</span>
+              ) : (
+                <span className="text-slate-400">階梯鎖利：波段曾賺 +35% 啟動 (-12%減半 / -18%出清)</span>
+              )}
             </div>
           </div>
         </div>
@@ -394,7 +452,6 @@ const evaluateMacroAdvice = (m, fallback10Y) => {
   const dxy = m?.dxy?.value ?? null;
   const dxyPct = m?.dxy?.changePct ?? null;
 
-  // 1. 通膨壓力卡片
   let inflationLevel = 'green';
   let inflationBadge = '綠燈：通膨受控';
   if (cpi != null && ((fed != null && cpi > fed) || cpi >= 3.3)) {
@@ -409,7 +466,6 @@ const evaluateMacroAdvice = (m, fallback10Y) => {
     ? `CPI ${cpi != null ? cpi.toFixed(2) + '%' : '--'} ${cpiCompare} Fed ${fed != null ? fed.toFixed(2) + '%' : '--'}`
     : 'CPI -- / Fed --';
 
-  // 2. 長債殖利率卡片
   let bondLevel = 'green';
   let bondBadge = '綠燈：估值友善';
   if (y10 != null && y10 >= 4.5) {
@@ -421,7 +477,6 @@ const evaluateMacroAdvice = (m, fallback10Y) => {
   }
   const bondText = `10Y 美債 ${y10 != null ? y10.toFixed(2) + '%' : '--'}`;
 
-  // 3. 市場情緒卡片
   let sentimentLevel = 'green';
   let sentimentBadge = '綠燈：情緒平穩';
   if ((vix != null && vix >= 25) || (twiiPct != null && twiiPct <= -2.0)) {
@@ -435,7 +490,6 @@ const evaluateMacroAdvice = (m, fallback10Y) => {
   const sentimentAccent = twiiPct != null ? `${twiiPct >= 0 ? '+' : ''}${twiiPct.toFixed(2)}%` : '--';
   const sentimentAccentColor = twiiPct != null ? (twiiPct >= 0 ? 'text-red-400' : 'text-emerald-400') : 'text-slate-400';
 
-  // 4. 殖利率利差卡片
   let spreadLevel = 'green';
   let spreadBadge = '綠燈：曲線健康';
   if (spread != null && spread < 0) {
@@ -448,7 +502,6 @@ const evaluateMacroAdvice = (m, fallback10Y) => {
   const spreadAccent = spread != null ? `${spread >= 0 ? '+' : ''}${spread.toFixed(2)}%` : '--';
   const spreadAccentColor = spreadLevel === 'red' ? 'text-red-400' : spreadLevel === 'yellow' ? 'text-amber-300' : 'text-emerald-400';
 
-  // 5. 就業市場卡片
   let jobLevel = 'green';
   let jobBadge = '綠燈：實體支撐';
   if (unrate != null && unrate >= 4.8) {
@@ -461,7 +514,6 @@ const evaluateMacroAdvice = (m, fallback10Y) => {
   const jobAccent = unrate != null ? `${unrate.toFixed(1)}%` : '--';
   const jobAccentColor = jobLevel === 'red' ? 'text-red-400' : jobLevel === 'yellow' ? 'text-amber-300' : 'text-emerald-400';
 
-  // 6. 美元指數 (DXY) 卡片
   let dxyLevel = 'green';
   let dxyBadge = '綠燈：資金寬鬆';
   if (dxy != null && dxy >= 106) {
@@ -487,7 +539,6 @@ const evaluateMacroAdvice = (m, fallback10Y) => {
   const redCount = cards.filter(c => c.level === 'red').length;
   const yellowCount = cards.filter(c => c.level === 'yellow').length;
 
-  // 景氣循環四象限動態定位 (0°=12點鐘方向, 順時針: 0-90 繁榮期, 90-180 衰退期, 180-270 蕭條期, 270-360 復甦期)
   let cyclePhase = 'EXPANSION';
   let cycleAngle = 55;
   let positionLabel = '溫和擴張．觀察區';
@@ -633,136 +684,108 @@ const savePriceCache = (newPrices, extraData) => {
   const cache = getPriceCache();
   const today = getTodayDate();
   const updatedCache = { ...cache };
-  Object.keys(newPrices).forEach(symbol => { 
-    const existing = updatedCache[symbol] || {};
-    updatedCache[symbol] = { 
-      ...existing,
-      price: newPrices[symbol], 
-      date: today, 
-      timestamp: Date.now(),
-      nav: extraData[symbol]?.nav || existing.nav,
-      navSource: extraData[symbol]?.navSource || existing.navSource,
-      yield: extraData[symbol]?.yield || existing.yield,
-      yieldSource: extraData[symbol]?.yieldSource || existing.yieldSource,
-      dateStr: extraData[symbol]?.dateStr || existing.dateStr,
-      priceSource: extraData[symbol]?.priceSource || existing.priceSource,
-      prevClose: extraData[symbol]?.prevClose || existing.prevClose
-    }; 
+  Object.keys(newPrices).forEach(symbol => {
+    const extra = extraData?.[symbol] || {};
+    updatedCache[symbol] = {
+      ...(updatedCache[symbol] || {}),
+      price: newPrices[symbol],
+      date: today,
+      ...(extra.nav !== undefined ? { nav: extra.nav, navSource: extra.navSource } : {}),
+      ...(extra.yield !== undefined ? { yield: extra.yield, yieldSource: extra.yieldSource } : {}),
+      ...(extra.prevClose !== undefined ? { prevClose: extra.prevClose } : {})
+    };
   });
-  localStorage.setItem('investment_price_cache', JSON.stringify(updatedCache));
-};
-
-const renderShape = (shape, cx, cy, color, size = 5) => {
-  const stroke = "#fff";
-  const strokeWidth = 1.5;
-  switch (shape) {
-    case 'circle': return <circle cx={cx} cy={cy} r={size} fill={color} stroke={stroke} strokeWidth={strokeWidth} />;
-    case 'triangle': return <path d={`M${cx},${cy-size} L${cx+size},${cy+size*0.8} L${cx-size},${cy+size*0.8} Z`} fill={color} stroke={stroke} strokeWidth={strokeWidth} />;
-    case 'diamond': return <path d={`M${cx},${cy-size} L${cx+size},${cy} L${cx},${cy+size} L${cx-size},${cy} Z`} fill={color} stroke={stroke} strokeWidth={strokeWidth} />;
-    case 'star': {
-      const s = size * 1.2;
-      return <path d={`M${cx},${cy-s} L${cx+s*0.3},${cy-s*0.3} L${cx+s},${cy-s*0.3} L${cx+s*0.5},${cy+s*0.2} L${cx+s*0.7},${cy+s} L${cx},${cy+s*0.5} L${cx-s*0.7},${cy+s} L${cx-s*0.5},${cy+s*0.2} L${cx-s},${cy-s*0.3} L${cx-s*0.3},${cy-s*0.3} Z`} fill={color} stroke={stroke} strokeWidth={strokeWidth} />;
-    }
-    case 'hexagon': {
-      const s = size * 1.1;
-      return <path d={`M${cx},${cy-s} L${cx+s*0.866},${cy-s*0.5} L${cx+s*0.866},${cy+s*0.5} L${cx},${cy+s} L${cx-s*0.866},${cy+s*0.5} L${cx-s*0.866},${cy-s*0.5} Z`} fill={color} stroke={stroke} strokeWidth={strokeWidth} />;
-    }
-    case 'square': return <rect x={cx-size} y={cy-size} width={size*2} height={size*2} fill={color} stroke={stroke} strokeWidth={strokeWidth} />;
-    default: return <g stroke={color} strokeWidth={2}><line x1={cx-size} y1={cy-size} x2={cx+size} y2={cy+size} /><line x1={cx-size} y1={cy+size} x2={cx+size} y2={cy-size} /></g>;
-  }
-};
-
-const detectAssetType = (symbol, name, category) => {
-  const isBondEtfSymbol = /^00\d{2,3}B/i.test(symbol);
-  const nameUpper = name ? name.toUpperCase() : '';
-  const categoryUpper = category ? category.toUpperCase() : '';
-
-  if (isBondEtfSymbol || (categoryUpper.includes('債') && (nameUpper.includes('ETF') || symbol.startsWith('00')))) {
-    return 'BOND_ETF';
-  }
-  if (categoryUpper === '債券' || nameUpper.includes('債')) {
-    return 'BOND';
-  }
-  if (symbol.startsWith('00') || nameUpper.includes('ETF') || nameUpper.includes('基金')) {
-    return 'ETF';
-  }
-  return 'STOCK'; 
-};
-
-const isLongTermBond = (name) => {
-  return name && (name.includes('20年') || name.includes('25年') || name.includes('30年') || name.includes('長天期') || name.includes('20+'));
+  try {
+    localStorage.setItem('investment_price_cache', JSON.stringify(updatedCache));
+  } catch (e) {}
 };
 
 const isUsAsset = (symbol) => {
-  return !symbol.includes('.TW') && !symbol.includes('.TWO') && symbol !== '定存' && !symbol.includes('TWD=X');
+  if (!symbol || symbol === '定存' || symbol.includes('-TD') || symbol === 'TWD=X' || symbol.startsWith('^')) return false;
+  return !symbol.includes('.TW') && !symbol.includes('.TWO');
 };
 
-const withTimer = async (name, promiseFn) => {
-  const start = performance.now();
-  try {
-    return await promiseFn();
-  } finally {
-    console.log(`[Timer] ${name} 耗時: ${(performance.now() - start).toFixed(2)} ms`);
+const detectAssetType = (symbol = '', name = '', category = '') => {
+  const s = String(symbol).toUpperCase();
+  const n = String(name);
+  const c = String(category);
+  const isBond = c.includes('債') || n.includes('債') || ['TLT', 'IEF', 'SHY', 'BND', 'AGG', 'TMF', 'SGOV'].includes(s);
+  const isEtf = n.includes('ETF') || s.startsWith('00') || ['SPY', 'QQQ', 'VOO', 'VTI', 'VT', 'SMH', 'SOXX', 'TLT', 'IEF', 'BND', 'AGG', 'SGOV'].includes(s);
+  if (isBond && isEtf) return 'BOND_ETF';
+  if (isBond) return 'BOND';
+  if (isEtf) return 'ETF';
+  return 'STOCK';
+};
+
+const isLongTermBond = (name = '') => {
+  const n = String(name);
+  return n.includes('20年') || n.includes('25年') || n.includes('30年') || n.includes('長天期') || n.toUpperCase().includes('TLT');
+};
+
+const withTimer = async (_label, fn) => {
+  return await fn();
+};
+
+const renderShape = (shape, cx, cy, color, r = 5) => {
+  switch (shape) {
+    case 'circle':
+      return <circle cx={cx} cy={cy} r={r} fill={color} stroke="#ffffff" strokeWidth="1" />;
+    case 'triangle':
+      return <polygon points={`${cx},${cy - r * 1.2} ${cx - r * 1.1},${cy + r} ${cx + r * 1.1},${cy + r}`} fill={color} stroke="#ffffff" strokeWidth="1" />;
+    case 'diamond':
+      return <polygon points={`${cx},${cy - r * 1.2} ${cx + r * 1.2},${cy} ${cx},${cy + r * 1.2} ${cx - r * 1.2},${cy}`} fill={color} stroke="#ffffff" strokeWidth="1" />;
+    case 'square':
+      return <rect x={cx - r} y={cy - r} width={r * 2} height={r * 2} fill={color} stroke="#ffffff" strokeWidth="1" />;
+    case 'hexagon': {
+      const pts = [0, 60, 120, 180, 240, 300].map(deg => {
+        const rad = (deg * Math.PI) / 180;
+        return `${cx + r * 1.15 * Math.cos(rad)},${cy + r * 1.15 * Math.sin(rad)}`;
+      }).join(' ');
+      return <polygon points={pts} fill={color} stroke="#ffffff" strokeWidth="1" />;
+    }
+    case 'star': {
+      const pts = [0, 36, 72, 108, 144, 180, 216, 252, 288, 324].map((deg, idx) => {
+        const rad = ((deg - 90) * Math.PI) / 180;
+        const radLen = idx % 2 === 0 ? r * 1.3 : r * 0.55;
+        return `${cx + radLen * Math.cos(rad)},${cy + radLen * Math.sin(rad)}`;
+      }).join(' ');
+      return <polygon points={pts} fill={color} stroke="#ffffff" strokeWidth="0.8" />;
+    }
+    default:
+      return (
+        <g stroke={color} strokeWidth="2" strokeLinecap="round">
+          <line x1={cx - r} y1={cy - r} x2={cx + r} y2={cy + r} />
+          <line x1={cx + r} y1={cy - r} x2={cx - r} y2={cy + r} />
+        </g>
+      );
   }
 };
 
-const smartFetch = async (targetUrl, returnType = 'json', timeoutMs = 4500, parentSignal = null) => {
+const smartFetch = async (targetUrl, returnType = 'json', timeoutMs = 6000, parentSignal = null) => {
   if (parentSignal?.aborted) throw new Error('AbortError: 手動中止');
-  const isYahoo = targetUrl.includes('yahoo.com');
-  const bypassUrl = targetUrl + (targetUrl.includes('?') ? '&' : '?') + `_t=${Date.now()}`;
-
-  let abortHandler;
-  try {
-    const controller = new AbortController();
-    const tid = setTimeout(() => controller.abort(), 1500); 
-    if (parentSignal) {
-      abortHandler = () => controller.abort();
-      parentSignal.addEventListener('abort', abortHandler);
-    }
-    
-    const res = await fetch(bypassUrl, {
-      method: 'GET', credentials: 'omit', cache: 'no-store',
-      headers: isYahoo ? { 'Accept': '*/*' } : undefined,
-      signal: controller.signal
-    });
-    const text = await res.text(); 
-    clearTimeout(tid); 
-    if (parentSignal && abortHandler) parentSignal.removeEventListener('abort', abortHandler);
-    
-    if (res.ok && !text.trim().toLowerCase().startsWith('<html')) {
-      return returnType === 'json' ? JSON.parse(text) : text;
-    }
-  } catch(e) {
-    if (parentSignal && abortHandler) parentSignal.removeEventListener('abort', abortHandler);
-    if (parentSignal?.aborted) throw new Error('AbortError: 手動中止');
-  }
-
-  const encodedUrl = encodeURIComponent(bypassUrl);
-  const proxyCb = `__pcb=${Date.now()}`;
-  
-  let proxies = [
-    { name: 'cors.lol', url: `https://api.cors.lol/?url=${encodedUrl}`, type: 'raw' },
-    { name: 'codetabs', url: `https://api.codetabs.com/v1/proxy?quest=${encodedUrl}&${proxyCb}`, type: 'raw' },
-    { name: 'allorigins-raw', url: `https://api.allorigins.win/raw?url=${encodedUrl}&disableCache=true&${proxyCb}`, type: 'raw' },
-    { name: 'thingproxy', url: `https://thingproxy.freeboard.io/fetch/${bypassUrl}`, type: 'raw' }
+  const encoded = encodeURIComponent(targetUrl);
+  const cb = Date.now();
+  const proxies = [
+    { url: `https://api.allorigins.win/raw?url=${encoded}&disableCache=true&_cb=${cb}`, type: 'raw' },
+    { url: `https://corsproxy.io/?url=${encoded}`, type: 'raw' },
+    { url: `https://api.codetabs.com/v1/proxy?quest=${encoded}&_cb=${cb}`, type: 'raw' },
+    { url: `https://api.allorigins.win/get?url=${encoded}&disableCache=true&_cb=${cb}`, type: 'wrapper' }
   ];
 
   try {
     const customProxy = localStorage.getItem('custom_proxy_url');
     if (customProxy && customProxy.trim() !== '') {
-      let pUrl = customProxy.trim();
-      const finalUrl = pUrl.includes('?') ? (pUrl.endsWith('=') ? pUrl + encodedUrl : pUrl + '&url=' + encodedUrl) : pUrl + '?url=' + encodedUrl;
-      proxies.unshift({ name: '自訂 Proxy', url: finalUrl, type: 'raw' });
+      const pUrl = customProxy.trim();
+      const finalUrl = pUrl.includes('?')
+        ? (pUrl.endsWith('=') ? pUrl + encoded : pUrl + '&url=' + encoded)
+        : pUrl + '?url=' + encoded;
+      proxies.unshift({ url: finalUrl, type: 'raw' });
     }
-  } catch(e) {}
-
-  if (!isYahoo) {
-    proxies.push({ name: 'allorigins-get', url: `https://api.allorigins.win/get?url=${encodedUrl}&disableCache=true&${proxyCb}`, type: 'wrapper' });
-  }
+  } catch (e) {}
 
   for (const proxy of proxies) {
     if (parentSignal?.aborted) throw new Error('AbortError: 手動中止');
-    let proxyAbortHandler;
+    let proxyAbortHandler = null;
     try {
       const controller = new AbortController();
       const tid = setTimeout(() => controller.abort(), timeoutMs);
@@ -770,21 +793,18 @@ const smartFetch = async (targetUrl, returnType = 'json', timeoutMs = 4500, pare
         proxyAbortHandler = () => controller.abort();
         parentSignal.addEventListener('abort', proxyAbortHandler);
       }
-      
+
       const res = await fetch(proxy.url, { method: 'GET', credentials: 'omit', cache: 'no-store', signal: controller.signal });
-      const text = await res.text(); 
+      const text = await res.text();
       clearTimeout(tid);
       if (parentSignal && proxyAbortHandler) parentSignal.removeEventListener('abort', proxyAbortHandler);
 
-      let resultData;
+      let resultData = null;
       if (proxy.type === 'wrapper') {
         const wrapper = JSON.parse(text);
-        if (wrapper.status && wrapper.status.http_code >= 400) throw new Error(`HTTP ${wrapper.status.http_code}`);
-        if (!wrapper.contents) throw new Error('No contents in wrapper');
+        if (wrapper.status && wrapper.status.http_code >= 400) throw new Error(`Wrapper HTTP ${wrapper.status.http_code}`);
         const contentText = wrapper.contents;
-        if (returnType === 'text' && (targetUrl.includes('.csv') || targetUrl.includes('output=csv')) && String(contentText).trim().toLowerCase().startsWith('<')) {
-          throw new Error('Proxy returned HTML instead of CSV');
-        }
+        if (!contentText) throw new Error('Empty wrapper contents');
         resultData = returnType === 'json' ? (typeof contentText === 'string' ? JSON.parse(contentText) : contentText) : contentText;
       } else {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -845,6 +865,7 @@ const processTechnicalData = (rawData) => {
   d = calculateSMA(d, 20); 
   d = calculateSMA(d, 60); 
   d = calculateSMA(d, 120); 
+  d = calculateSMA(d, 240); 
   d = calculateKD(d, 9); 
   d = calculateMACD(d); 
   const rsi6 = calculateRSI(d, 6); 
@@ -964,18 +985,21 @@ const App = () => {
   const [autoBatchProgress, setAutoBatchProgress] = useState('');
   const [enableWebAutoAnalysis, setEnableWebAutoAnalysis] = useState(false);
 
-  // 1. System Logs Hook
+  // 1. System Logs Hook (使用非同步排程避免在 React render 期間觸發 setState 錯誤)
   useEffect(() => {
     const originalLog = console.log; const originalWarn = console.warn; const originalError = console.error;
     const handleLog = (level, originalFn, ...args) => {
       const msg = args.map(a => {
         if (a instanceof Error) return a.message;
-        if (typeof a === 'object') { try { return JSON.stringify(a); } catch(e) { return String(a); } }
+        if (typeof a === 'object' && a !== null) { try { return JSON.stringify(a); } catch(e) { return String(a); } }
         return String(a);
       }).join(' ');
       if (level === 'warn' && msg.includes('of chart should be greater than 0')) return;
       originalFn(...args); 
-      setAppLogs(prev => [...prev, { time: new Date().toLocaleTimeString('zh-TW', { hour12: false }), level, msg }].slice(-200));
+      const timeStr = new Date().toLocaleTimeString('zh-TW', { hour12: false });
+      setTimeout(() => {
+        setAppLogs(prev => [...prev, { time: timeStr, level, msg }].slice(-200));
+      }, 0);
     };
     console.log = (...args) => handleLog('info', originalLog, ...args);
     console.warn = (...args) => handleLog('warn', originalWarn, ...args);
@@ -1176,8 +1200,8 @@ const App = () => {
       } else if (lastPoint.date === latestDateStr && !lastPoint.isManual) { 
         merged[merged.length - 1] = { 
           ...lastPoint, close: currentPrice, 
-          high: Math.max(lastPoint.high, currentPrice), 
-          low: Math.min(lastPoint.low, currentPrice) 
+          high: Math.max(lastPoint.high ?? currentPrice, currentPrice), 
+          low: Math.min(lastPoint.low ?? currentPrice, currentPrice) 
         }; 
       }
     }
@@ -1564,7 +1588,6 @@ const App = () => {
     if (!forceRefresh) {
       try {
         const cached = JSON.parse(localStorage.getItem('alpha_macro_data_cache') || 'null');
-        // 僅當快取包含有效 FRED 資料時才直接使用，避免把網路異常的空資料鎖住一整天
         if (cached && cached.cacheDate === today && cached.data && hasFredData(cached.data)) {
           setMacroData(cached.data);
           return cached.data;
@@ -1584,7 +1607,6 @@ const App = () => {
             const json = await res.json();
             if (json && json.status === 'success' && json.macro) {
               gasResult = json.macro;
-              // 若 GAS 已完整取得 4 項 FRED 指標，直接使用並更新快取
               if (gasResult.fedRate && gasResult.usCpiYoY && gasResult.usUnrate && gasResult.spread10Y2Y) {
                 setMacroData(gasResult);
                 localStorage.setItem('alpha_macro_data_cache', JSON.stringify({ cacheDate: today, data: gasResult }));
@@ -1603,7 +1625,6 @@ const App = () => {
 
       const startYear = new Date().getFullYear() - 2;
 
-      // 專用 FRED CSV 抓取器：不附加干擾參數至 FRED URL、嚴格驗證 CSV 避免 HTML 錯誤頁、多節點輪詢備援
       const fetchFred = async (seriesId, calcYoY = false) => {
         const cleanFredUrl = `https://fred.stlouisfed.org/graph/fredgraph.csv?id=${encodeURIComponent(seriesId)}&cosd=${startYear}-01-01`;
         const encoded = encodeURIComponent(cleanFredUrl);
@@ -1672,9 +1693,7 @@ const App = () => {
 
             const parsed = parseFredCsv(csvText);
             if (parsed) return parsed;
-          } catch (e) {
-            // 單一節點失敗，自動切換下一個 Proxy 節點
-          }
+          } catch (e) {}
         }
         return null;
       };
@@ -1691,7 +1710,6 @@ const App = () => {
         } catch (e) { return null; }
       };
 
-      // FRED 4 項依序節流抓取（避免手機端公共 Proxy 併發觸發 429 限流），同時並行抓取 Yahoo 4 項
       const fetchFredAllSequential = async () => {
         const fedRate = gasResult?.fedRate || await fetchFred('FEDFUNDS', false);
         if (!gasResult?.usCpiYoY) await delay(200);
@@ -1718,7 +1736,6 @@ const App = () => {
         timeZone: 'Asia/Taipei', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit'
       }).format(new Date());
 
-      // 若本次單項抓取失敗，自動以最近一次成功抓取的有效數值補齊，避免畫面空白
       const result = {
         updatedAt,
         fedRate: fredRes.fedRate || lastValid.fedRate || null,
@@ -1732,7 +1749,6 @@ const App = () => {
       };
 
       setMacroData(result);
-      // 僅將成功取得的項目寫入 lastValid；且僅在本次至少取得一項 FRED 數據時才標記今日快取完成
       const nextValid = { ...lastValid };
       ['fedRate', 'usCpiYoY', 'usUnrate', 'spread10Y2Y', 'us10Y', 'vix', 'dxy', 'twii'].forEach(k => {
         if (result[k]) nextValid[k] = result[k];
@@ -1810,7 +1826,7 @@ const App = () => {
     if (!symbolsToFetchList.includes('^TNX')) symbolsToFetchList.push('^TNX');
     if (!symbolsToFetchList.includes('^TYX')) symbolsToFetchList.push('^TYX'); 
     
-    const fetchTEWithTimer = async () => { const start = performance.now(); const res = await fetchTradingEconomicsYields(signal); return res; };
+    const fetchTEWithTimer = async () => { const res = await fetchTradingEconomicsYields(signal); return res; };
     const tePromise = fetchTEWithTimer();
 
     const symbolToName = {}; data.forEach(item => { symbolToName[item['標的']] = item['名稱']; });
@@ -1937,7 +1953,7 @@ const App = () => {
       setActiveTab('config');
       throw new Error("請先設定 API Key");
     }
-    const models = [...new Set([selectedModel, ...AVAILABLE_MODELS.map(m => m.id)])];
+    const models = [...new Set([selectedModel, ...AVAILABLE_MODELS.map(m => m.id), 'gemini-2.5-flash'])];
     const backoffDelays = [1000, 2000, 4000, 8000, 16000];
 
     for (const model of models) {
@@ -1963,6 +1979,7 @@ const App = () => {
           if (!response.ok) {
             let errMsg = await response.text(); try { const errData = JSON.parse(errMsg); if (errData.error?.message) errMsg = errData.error.message; } catch (e) {}
             if ((response.status === 400 && errMsg.toLowerCase().includes('api key')) || response.status === 403) throw new Error(`API Key 無效 (${errMsg})`);
+            if (response.status === 404) break; // 模型名稱不存在，直接嘗試下一個備援模型
             throw new Error(`HTTP ${response.status} - ${errMsg}`);
           }
           const data = await response.json(); 
@@ -2068,14 +2085,16 @@ ${macroContextStr}
       const stockName = assetInfo?.['名稱'] || symbol; const category = assetInfo?.['類別'] || '股票'; const assetType = detectAssetType(symbol, stockName, category);
       const currentMonthPrefix = today.substring(0, 7); 
       
-      // 計算當月的交易紀錄
+      // 計算當月的交易紀錄與最早買入日 (供階梯移動鎖利計算波段最高價)
       let hasBoughtThisMonth = false;
       let addOnCountThisMonth = 0;
       let maxPriceThisMonth = 0;
+      let earliestBuyDate = null;
       
       portfolioData.forEach(item => {
         if (item['標的'] === symbol) {
           const rawDate = String(item['日期'] || '').trim();
+          const normalizedDate = normalizeDateStr(rawDate);
           const parts = rawDate.split(/[\/\-]/);
           let datePrefix = "";
           if (parts.length >= 2) {
@@ -2084,6 +2103,11 @@ ${macroContextStr}
           
           const strat = String(item['策略'] || '');
           const price = parseFloat(item['價格']) || 0;
+          const shares = parseFloat(item['股數']) || 0;
+
+          if (price > 0 && shares > 0 && normalizedDate && (!earliestBuyDate || normalizedDate < earliestBuyDate)) {
+            earliestBuyDate = normalizedDate;
+          }
           
           if (datePrefix === currentMonthPrefix) {
             if (strat === '基礎買入' || strat.includes('基礎')) {
@@ -2108,46 +2132,94 @@ ${macroContextStr}
       const truePrevClose = metaPrevCloseOverride ?? etfData?.prevClose;
       if (truePrevClose !== undefined && truePrevClose !== null && !isNaN(truePrevClose)) prevClose = truePrevClose;
 
-      // 計算持倉成本、未實現報酬率、近60日高點回撤與季線狀態 (供出場紀律判斷)
+      // 計算持倉損益、高利率風控(10Y>4.5%凍結加碼與-12%硬停損)與階梯式移動鎖利
       const avgCost = assetInfo ? (assetInfo.isUS ? assetInfo.buyPriceRaw : assetInfo.buyPrice) : 0;
-      const unrealizedRoiPct = (avgCost > 0 && currentPrice > 0) ? ((currentPrice - avgCost) / avgCost) * 100 : null;
-      const recent60 = data.slice(-60);
-      const recentPeak60d = recent60.length > 0 ? Math.max(...recent60.map(d => d.high || d.close || 0)) : 0;
-      const drawdown60dPct = (recentPeak60d > 0 && currentPrice > 0) ? ((currentPrice - recentPeak60d) / recentPeak60d) * 100 : 0;
       const bias20Pct = (latest.MA20 && latest.MA20 > 0) ? ((currentPrice - latest.MA20) / latest.MA20) * 100 : null;
-      const belowMA60 = latest.MA60 != null && latest.MA60 > 0 && currentPrice < latest.MA60;
       const isCore = classification === 'CORE';
-      const isEmergencyExit = !isCore && ((unrealizedRoiPct !== null && unrealizedRoiPct <= -15 && belowMA60) || (drawdown60dPct <= -20 && belowMA60));
+      const us10YVal = macroData?.us10Y?.value ?? (usBondYields['10Y'] ? Number(usBondYields['10Y']) : null);
+      const rc = evaluatePositionRiskControls({
+        currentPrice,
+        avgCost,
+        ma60: latest.MA60,
+        chartData: data,
+        earliestBuyDate,
+        us10YVal,
+        isCore
+      });
+      const {
+        isHighRateEnv,
+        hardStopThreshold,
+        belowMA60,
+        isAddOnFrozen,
+        unrealizedRoiPct,
+        recentPeak60d,
+        drawdown60dPct,
+        wavePeakPrice,
+        peakRoiPct,
+        waveDrawdownPct,
+        isTrailingStopArmed,
+        trailingReducePrice,
+        trailingExitAllPrice,
+        isTrailingStopReduce50,
+        isTrailingStopExitAll,
+        isEmergencyExit
+      } = rc;
 
-      const holdingContext = `持倉現況：平均成本=${avgCost > 0 ? formatPrice(avgCost) : '無'}、未實現報酬率=${unrealizedRoiPct !== null ? (unrealizedRoiPct >= 0 ? '+' : '') + unrealizedRoiPct.toFixed(2) + '%' : '無'}、近60日高點=${recentPeak60d > 0 ? formatPrice(recentPeak60d) : '無'}(回落${drawdown60dPct.toFixed(2)}%)、月線乖離=${bias20Pct !== null ? (bias20Pct >= 0 ? '+' : '') + bias20Pct.toFixed(2) + '%' : '無'}、季線狀態=${belowMA60 ? '已跌破MA60' : '站穩MA60之上'}。`;
+      const trailingStatusText = isTrailingStopArmed
+        ? `已啟動(波段最高曾賺+${peakRoiPct.toFixed(2)}%>=35%｜50%減碼價=${formatPrice(trailingReducePrice)} / 全出清價=${formatPrice(trailingExitAllPrice)}｜目前回撤${waveDrawdownPct.toFixed(2)}%)`
+        : `未啟動(波段最高獲利=${peakRoiPct !== null ? (peakRoiPct >= 0 ? '+' : '') + peakRoiPct.toFixed(2) + '%' : '無'}，達+35%即啟動)`;
+
+      const holdingContext = `持倉現況：平均成本=${avgCost > 0 ? formatPrice(avgCost) : '無'}、未實現報酬率=${unrealizedRoiPct !== null ? (unrealizedRoiPct >= 0 ? '+' : '') + unrealizedRoiPct.toFixed(2) + '%' : '無'}、波段最高價=${wavePeakPrice > 0 ? formatPrice(wavePeakPrice) : '無'}(距高點回撤${waveDrawdownPct.toFixed(2)}%)、近60日高點=${recentPeak60d > 0 ? formatPrice(recentPeak60d) : '無'}(回落${drawdown60dPct.toFixed(2)}%)、月線乖離=${bias20Pct !== null ? (bias20Pct >= 0 ? '+' : '') + bias20Pct.toFixed(2) + '%' : '無'}、季線狀態=${belowMA60 ? '已跌破MA60' : '站穩MA60之上'}。\n階梯式移動鎖利狀態：${trailingStatusText}。`;
+
+      const freezeRulePrompt = isAddOnFrozen
+        ? `【高利率破季線凍結加碼防線已啟動】：目前 10年期美債殖利率=${rc.us10YVal.toFixed(2)}% (> 4.5%) 且標的跌破季線 MA60，系統全面凍結「加碼1」與「加碼2」機制，避免資金成本結構劣化下逆勢攤平（嚴格禁止輸出 ADD_BONUS 與 ADD_ALL）！`
+        : `【高利率加碼凍結監控】：目前 10年期美債殖利率=${rc.us10YVal !== null ? rc.us10YVal.toFixed(2) + '%' : '無數據'}、季線狀態=${belowMA60 ? '跌破MA60' : '站穩MA60'}，加碼1/加碼2正常運作（若 10Y > 4.5% 且跌破 MA60 將全面凍結）。`;
+
+      const trailingRuleText = `【階梯式移動鎖利 (Trailing Stop)】：當波段未實現獲利曾達 +35% 以上，只要自波段最高價回撤達 12% (${formatPrice(trailingReducePrice)}) 強制啟動第一道 50% 減碼 (REDUCE)；回撤達 18% (${formatPrice(trailingExitAllPrice)}) 強制全數出清 (SELL_ALL)，**不再苦候跌破季線，且豁免當日下跌禁賣限制**！`;
+
       const exitRules = isCore
-        ? `【核心資產出場紀律】：原則上僅減碼再平衡、**絕對禁止全數出清 (禁止輸出 SELL_ALL)**。僅當「未實現報酬率>=+30% 且 (RSI>75 或 月線正乖離>+10% 或 總經紅燈過熱)」或「跌破季線MA60且總經衰退」且今日未跌(現價>=昨收)時，才可輸出 REDUCE 部分減碼。`
-        : `【衛星資產出場紀律】：嚴守停利與停損！\n- 減碼 (REDUCE)：獲利>=+20%且高檔轉弱(RSI>75或跌破MA20)，或虧損達-8%~-12%且趨勢轉空時，於今日未跌(現價>=昨收)建議部分減碼。\n- 全數出清 (SELL_ALL)：觸及硬停損(未實現報酬率<=-15%且跌破季線MA60)或波段崩壞(自近60日高點回落<=-20%且跌破MA60)，**可豁免當日下跌禁賣限制**，果斷輸出 SELL_ALL 保命。`;
+        ? `${trailingRuleText}\n【核心資產出場紀律】：除觸發上述階梯式移動鎖利(-18%全數出清)外，原則上僅減碼再平衡、禁止任意出清。僅當「未實現報酬率>=+30% 且 (RSI>75 或 月線正乖離>+10% 或 總經紅燈過熱)」或「跌破季線MA60且總經衰退」且今日未跌(現價>=昨收)時，才可輸出 REDUCE 部分減碼。`
+        : `${trailingRuleText}\n【衛星資產出場紀律】：嚴守停利與停損！${isHighRateEnv ? '（高利率環境 10Y > 4.5%，硬停損門檻已由 -15% 縮窄至 -12%）' : '（常態硬停損門檻 -15%）'}\n- 減碼 (REDUCE)：獲利>=+20%且高檔轉弱(RSI>75或跌破MA20)，或虧損達-8%~-10%且趨勢轉空時，於今日未跌(現價>=昨收)建議部分減碼；若觸發移動鎖利回撤12%則強制減碼50%。\n- 全數出清 (SELL_ALL)：觸及硬停損(未實現報酬率<=${hardStopThreshold}%且跌破季線MA60)、波段崩壞(自近60日高點回落<=-20%且跌破MA60)，或觸發移動鎖利回撤18%，**皆可豁免當日下跌禁賣限制**，果斷輸出 SELL_ALL 保命。`;
       
       let keyMetrics = "";
       if (assetType === 'ETF' || assetType === 'BOND_ETF') keyMetrics += `\n- 淨值: ${etfData?.nav ? etfData.nav : '無'}`;
       if (assetType === 'BOND' || assetType === 'BOND_ETF' || (assetType === 'ETF' && etfData?.yield)) keyMetrics += `\n- 殖利率: ${etfData?.yield ? (etfData.yield < 1 ? etfData.yield*100 : etfData.yield).toFixed(2)+'%' : '無'}`;
       if (assetType === 'BOND' || assetType === 'BOND_ETF' || isUsAsset(symbol)) keyMetrics += `\n- 基準殖利率: ${benchmarkYield || '無'}`;
 
+      const allowSellAll = !isCore || isTrailingStopArmed;
       let dcaStrategy = "";
       let signalRules = "";
-      let allowedSignals = isCore ? "ADD_ALL/ADD_BASIC/ADD_BONUS/REDUCE/HOLD" : "ADD_ALL/ADD_BASIC/ADD_BONUS/REDUCE/SELL_ALL/HOLD";
-      let restrictAddAll = false; // 防呆旗標
-      let addOnConstraint = `\n加碼鐵律：當月已加碼 ${addOnCountThisMonth} 次 (上限2次)，當月最高買價 ${maxPriceThisMonth > 0 ? maxPriceThisMonth.toFixed(2) : '無'}。若現價大於當月最高買價，或加碼次數已達2次，絕對禁止加碼(僅能輸出HOLD/REDUCE${isCore ? '' : '/SELL_ALL'})。`;
+      let allowedSignals = allowSellAll ? "ADD_ALL/ADD_BASIC/ADD_BONUS/REDUCE/SELL_ALL/HOLD" : "ADD_ALL/ADD_BASIC/ADD_BONUS/REDUCE/HOLD";
+      let restrictAddAll = false;
+      let addOnConstraint = `\n加碼鐵律：當月已加碼 ${addOnCountThisMonth} 次 (上限2次)，當月最高買價 ${maxPriceThisMonth > 0 ? maxPriceThisMonth.toFixed(2) : '無'}。若現價大於當月最高買價，或加碼次數已達2次，絕對禁止加碼(僅能輸出HOLD/REDUCE${allowSellAll ? '/SELL_ALL' : ''})。`;
 
       if (isDCA && hasBoughtThisMonth) {
         restrictAddAll = true;
-        allowedSignals = isCore ? "ADD_BONUS/REDUCE/HOLD" : "ADD_BONUS/REDUCE/SELL_ALL/HOLD";
-        dcaStrategy = `3. 【定期定額 (本月已扣款)】：本月已完成基礎買入。目前**僅需**評估是否觸發加碼條件(${ADDON_LABELS[settings.addon]||'無'}, ${ADDON_LABELS[settings.addon2]||'無'})或出場條件，不再產生基礎扣款訊號。`;
-        signalRules = `【絕對強制規則】本月已完成扣款！\n嚴格限制只能輸出以下之一：${allowedSignals}。\n**禁止輸出 ADD_ALL 或 ADD_BASIC**（違者判定為重大分析失誤）。`;
+        allowedSignals = isAddOnFrozen
+          ? (allowSellAll ? "REDUCE/SELL_ALL/HOLD" : "REDUCE/HOLD")
+          : (allowSellAll ? "ADD_BONUS/REDUCE/SELL_ALL/HOLD" : "ADD_BONUS/REDUCE/HOLD");
+        dcaStrategy = isAddOnFrozen
+          ? `3. 【定期定額 (本月已扣款｜高利率破季線凍結加碼)】：本月已完成基礎買入，且因 10Y美債>4.5% 並跌破 MA60，加碼1與加碼2已全面凍結，禁止任何買進訊號。`
+          : `3. 【定期定額 (本月已扣款)】：本月已完成基礎買入。目前**僅需**評估是否觸發加碼條件(${ADDON_LABELS[settings.addon]||'無'}, ${ADDON_LABELS[settings.addon2]||'無'})或出場條件，不再產生基礎扣款訊號。`;
+        signalRules = `【絕對強制規則】本月已完成扣款${isAddOnFrozen ? '且高利率破季線已凍結加碼' : ''}！\n嚴格限制只能輸出以下之一：${allowedSignals}。\n**禁止輸出 ${isAddOnFrozen ? '任何 ADD 買進訊號' : 'ADD_ALL 或 ADD_BASIC'}**（違者判定為重大分析失誤）。`;
       } else if (isDCA) {
-        dcaStrategy = `3. 【定期定額 (尋找買點)】：尋找低點扣款。月底強制扣款判斷: ${isLastTradingDay?'是':'否'}。若強制扣款成立，請視為基礎扣款條件成立。`;
-        signalRules = `燈號規則：\n${isCore ? '' : '- SELL_ALL (衛星硬停損/破季線崩壞全數出清)\n'}- REDUCE (達減碼標準且未跌)\n- ADD_ALL (基礎+加碼皆成立且未漲)\n- ADD_BASIC (僅基礎成立未漲)\n- ADD_BONUS (僅加碼成立未漲)\n- HOLD (其他或遭鐵律阻擋)`;
+        if (isAddOnFrozen) {
+          allowedSignals = allowSellAll ? "ADD_BASIC/REDUCE/SELL_ALL/HOLD" : "ADD_BASIC/REDUCE/HOLD";
+          dcaStrategy = `3. 【定期定額 (尋找買點｜高利率破季線凍結加碼)】：月底強制扣款判斷: ${isLastTradingDay?'是':'否'}。因 10Y美債>4.5% 且跌破 MA60，「加碼1」與「加碼2」全面凍結，僅可評估基礎扣款 (ADD_BASIC) 或出場條件，嚴禁 ADD_ALL / ADD_BONUS。`;
+          signalRules = `【高利率破季線凍結加碼規則】嚴格限制只能輸出以下之一：${allowedSignals}。\n**禁止輸出 ADD_ALL 或 ADD_BONUS**。`;
+        } else {
+          dcaStrategy = `3. 【定期定額 (尋找買點)】：尋找低點扣款。月底強制扣款判斷: ${isLastTradingDay?'是':'否'}。若強制扣款成立，請視為基礎扣款條件成立。`;
+          signalRules = `燈號規則：\n${allowSellAll ? '- SELL_ALL (衛星硬停損/破季線崩壞，或移動鎖利回撤18%全數出清)\n' : ''}- REDUCE (達減碼標準且未跌，或移動鎖利回撤12%強制減碼50%)\n- ADD_ALL (基礎+加碼皆成立且未漲)\n- ADD_BASIC (僅基礎成立未漲)\n- ADD_BONUS (僅加碼成立未漲)\n- HOLD (其他或遭鐵律阻擋)`;
+        }
       } else {
         restrictAddAll = true;
-        allowedSignals = isCore ? "ADD_BONUS/REDUCE/HOLD" : "ADD_BONUS/REDUCE/SELL_ALL/HOLD";
-        dcaStrategy = `3. 【單筆投入】：純粹依據加碼條件(${ADDON_LABELS[settings.addon]||'無'}, ${ADDON_LABELS[settings.addon2]||'無'})與出場紀律尋找買賣點。`;
-        signalRules = `【單筆投入規則】\n嚴格限制只能輸出以下之一：${allowedSignals}。\n**禁止輸出 ADD_ALL 或 ADD_BASIC**。`;
+        allowedSignals = isAddOnFrozen
+          ? (allowSellAll ? "REDUCE/SELL_ALL/HOLD" : "REDUCE/HOLD")
+          : (allowSellAll ? "ADD_BONUS/REDUCE/SELL_ALL/HOLD" : "ADD_BONUS/REDUCE/HOLD");
+        dcaStrategy = isAddOnFrozen
+          ? `3. 【單筆投入 (高利率破季線凍結加碼)】：因 10Y美債>4.5% 且跌破 MA60，加碼1與加碼2已全面凍結，僅能評估觀望或出場條件。`
+          : `3. 【單筆投入】：純粹依據加碼條件(${ADDON_LABELS[settings.addon]||'無'}, ${ADDON_LABELS[settings.addon2]||'無'})與出場紀律尋找買賣點。`;
+        signalRules = `【單筆投入規則】\n嚴格限制只能輸出以下之一：${allowedSignals}。\n**禁止輸出 ${isAddOnFrozen ? '任何 ADD 買進訊號' : 'ADD_ALL 或 ADD_BASIC'}**。`;
       }
 
       const startDate = data[0]?.date || '未知';
@@ -2175,9 +2247,10 @@ ${holdingContext}
 數據：${keyMetrics}
 ${macroContextStr}
 ${volFilterPrompt}
+${freezeRulePrompt}
 ${exitRules}
 指標：MA20=${latest.MA20?formatPrice(latest.MA20):'-'}, MA60=${latest.MA60?formatPrice(latest.MA60):'-'}, KD(${latest.K?formatPrice(latest.K):'-'},${latest.D?formatPrice(latest.D):'-'}), MACD=${latest.OSC?formatPrice(latest.OSC):'-'}, RSI=${latest.RSI6?formatPrice(latest.RSI6):'-'}, 布林下=${latest.BBL?formatPrice(latest.BBL):'-'}
-鐵律：現價>=昨收絕對禁買(HOLD/REDUCE${isCore ? '' : '/SELL_ALL'})；現價<昨收絕對禁賣(HOLD/ADD，衛星觸及硬停損SELL_ALL除外)。${addOnConstraint}
+鐵律：現價>=昨收絕對禁買(HOLD/REDUCE${allowSellAll ? '/SELL_ALL' : ''})；現價<昨收絕對禁賣(HOLD/ADD，觸及衛星硬停損或階梯移動鎖利除外)。${addOnConstraint}
 ${signalRules}
 
 嚴格格式輸出(無Markdown)：
@@ -2196,11 +2269,12 @@ ${holdingContext}
 數據：${keyMetrics}
 ${macroContextStr}
 ${volFilterPrompt}
+${freezeRulePrompt}
 ${exitRules}
 指標：MA20=${latest.MA20?formatPrice(latest.MA20):'-'}, MA60=${latest.MA60?formatPrice(latest.MA60):'-'}, KD(${latest.K?formatPrice(latest.K):'-'},${latest.D?formatPrice(latest.D):'-'}), MACD=${latest.OSC?formatPrice(latest.OSC):'-'}, RSI=${latest.RSI6?formatPrice(latest.RSI6):'-'}, 布林下=${latest.BBL?formatPrice(latest.BBL):'-'}
-鐵律：現價>=昨收絕對禁買(HOLD/REDUCE${isCore ? '' : '/SELL_ALL'})；現價<昨收絕對禁賣(HOLD/ADD，衛星觸及硬停損SELL_ALL除外)。${addOnConstraint}
+鐵律：現價>=昨收絕對禁買(HOLD/REDUCE${allowSellAll ? '/SELL_ALL' : ''})；現價<昨收絕對禁賣(HOLD/ADD，觸及衛星硬停損或階梯移動鎖利除外)。${addOnConstraint}
 濾網：1.大波動(MACD綠柱收斂/DIF金叉) 2.小波動(布林下緣) 3.大盤ETF(KD<20) 4.科技ETF(折價/RSI<30) 5.債券ETF(殖利率創高)。
-策略要求：根據技術支撐與持倉成本提供【預估加碼目標價】與【減碼/停損防線價】。
+策略要求：根據技術支撐與持倉成本提供【預估加碼目標價】與【減碼/停損/移動鎖利防線價】。
 
 【維度 2：看懂市場正在定價什麼】
 「請以股票研究分析師角度，分析［${symbol} (${stockName}) / ${category}］。
@@ -2263,36 +2337,60 @@ ${signalRules}
         const blockAddByRule = (addOnCountThisMonth >= 2) || (maxPriceThisMonth > 0 && currentPrice > maxPriceThisMonth);
 
         // 【系統防呆與出場風控護欄】直接凌駕於 AI 判斷之上
-        if (isEmergencyExit) {
+        if (isTrailingStopExitAll) {
             finalResult.signal = 'SELL_ALL';
-            finalResult.summary = `【系統風控強制出清】衛星資產觸及硬停損防線(報酬${unrealizedRoiPct !== null ? unrealizedRoiPct.toFixed(1) + '%' : '--'}/高點回落${drawdown60dPct.toFixed(1)}%且破季線)，強制建議全數出清！ ` + finalResult.summary;
+            finalResult.summary = `【階梯移動鎖利強制出清】波段最高獲利曾達 +${peakRoiPct.toFixed(1)}%(>=35%)，現自高點(${formatPrice(wavePeakPrice)})回撤 ${Math.abs(waveDrawdownPct).toFixed(1)}%(>=18%)，不再候季線強制全數出清鎖利！ ` + finalResult.summary;
             majoritySignal = 'SELL_ALL';
+        } else if (isEmergencyExit) {
+            finalResult.signal = 'SELL_ALL';
+            finalResult.summary = `【系統風控強制出清】衛星資產觸及${isHighRateEnv ? '高利率縮窄(-12%)' : '硬停損(-15%)'}防線(報酬${unrealizedRoiPct !== null ? unrealizedRoiPct.toFixed(1) + '%' : '--'}/高點回落${drawdown60dPct.toFixed(1)}%且破季線)，強制建議全數出清！ ` + finalResult.summary;
+            majoritySignal = 'SELL_ALL';
+        } else if (isTrailingStopReduce50) {
+            finalResult.signal = 'REDUCE';
+            finalResult.summary = `【階梯移動鎖利強制減碼50%】波段最高獲利曾達 +${peakRoiPct.toFixed(1)}%(>=35%)，現自高點(${formatPrice(wavePeakPrice)})回撤 ${Math.abs(waveDrawdownPct).toFixed(1)}%(>=12%)，強制啟動第一道50%減碼鎖利！ ` + finalResult.summary;
+            majoritySignal = 'REDUCE';
         } else if (isCore && finalResult.signal === 'SELL_ALL') {
             if (blockReduceByPrice) {
                 finalResult.signal = 'HOLD';
-                finalResult.summary = "【系統防呆攔截】核心資產不出清且現價低於昨收，暫緩減碼觀望。 " + finalResult.summary;
+                finalResult.summary = "【系統防呆攔截】核心資產未觸發移動鎖利不出清且現價低於昨收，暫緩減碼觀望。 " + finalResult.summary;
                 majoritySignal = 'HOLD';
             } else {
                 finalResult.signal = 'REDUCE';
-                finalResult.summary = "【系統防呆修正】核心資產原則上不出清，降級為部分減碼。 " + finalResult.summary;
+                finalResult.summary = "【系統防呆修正】核心資產未觸發移動鎖利原則上不出清，降級為部分減碼。 " + finalResult.summary;
                 majoritySignal = 'REDUCE';
             }
         } else if (blockReduceByPrice && (finalResult.signal === 'REDUCE' || finalResult.signal === 'SELL_ALL')) {
             finalResult.signal = 'HOLD';
-            finalResult.summary = "【系統防呆攔截】現價低於昨收且未達硬停損，遵守不殺低原則暫緩賣出。 " + finalResult.summary;
+            finalResult.summary = "【系統防呆攔截】現價低於昨收且未達硬停損/移動鎖利，遵守不殺低原則暫緩賣出。 " + finalResult.summary;
             majoritySignal = 'HOLD';
         } else if (blockAddByPrice && finalResult.signal.includes('ADD')) {
             finalResult.signal = 'HOLD';
             finalResult.summary = "【系統防呆攔截】現價未低於昨收，強制禁買觀望。 " + finalResult.summary;
             majoritySignal = 'HOLD';
+        } else if (isAddOnFrozen && (finalResult.signal === 'ADD_ALL' || finalResult.signal === 'ADD_BONUS')) {
+            if (!restrictAddAll && finalResult.signal === 'ADD_ALL') {
+                finalResult.signal = 'ADD_BASIC';
+                finalResult.summary = `【系統風控凍結加碼】10Y美債(${rc.us10YVal.toFixed(2)}%)>4.5%且破MA60，凍結加碼1/2，僅保留基礎定期定額。 ` + finalResult.summary;
+                majoritySignal = 'ADD_BASIC';
+            } else {
+                finalResult.signal = 'HOLD';
+                finalResult.summary = `【系統風控凍結加碼】10Y美債(${rc.us10YVal.toFixed(2)}%)>4.5%且破MA60，已全面凍結加碼1/2，避免逆勢攤平強制觀望。 ` + finalResult.summary;
+                majoritySignal = 'HOLD';
+            }
         } else if (blockAddByRule && finalResult.signal.includes('ADD')) {
             finalResult.signal = 'HOLD';
             finalResult.summary = "【系統防呆攔截】觸發當月加碼鐵律(次數或買價上限)，強制觀望。 " + finalResult.summary;
             majoritySignal = 'HOLD';
         } else if (restrictAddAll && (finalResult.signal === 'ADD_ALL' || finalResult.signal === 'ADD_BASIC')) {
-            finalResult.signal = 'ADD_BONUS';
-            finalResult.summary = "【系統防呆修正】" + finalResult.summary;
-            majoritySignal = 'ADD_BONUS';
+            if (isAddOnFrozen) {
+                finalResult.signal = 'HOLD';
+                finalResult.summary = `【系統風控凍結加碼】10Y美債(${rc.us10YVal.toFixed(2)}%)>4.5%且破MA60，已全面凍結加碼1/2，強制觀望。 ` + finalResult.summary;
+                majoritySignal = 'HOLD';
+            } else {
+                finalResult.signal = 'ADD_BONUS';
+                finalResult.summary = "【系統防呆修正】" + finalResult.summary;
+                majoritySignal = 'ADD_BONUS';
+            }
         }
 
         const modePrefix = customAnalysisType === 'STRATEGY_BACKTEST' ? '【策略回測】' : '';
@@ -2403,7 +2501,7 @@ ${signalRules}
     }, 60000);
 
     return () => clearInterval(timer);
-  }, [tradableSymbols, isUiLocked, isAutoBatchRunning]);
+  }, [tradableSymbols, isUiLocked, isAutoBatchRunning, enableWebAutoAnalysis]);
 
   // 序列化批次執行引擎
   const startAutoBatchAnalysis = async (runType) => {
@@ -2419,12 +2517,10 @@ ${signalRules}
         const symbol = tradableSymbols[i]['標的'];
         const settings = investmentSettings[symbol] || {};
         
-        // 略過設定為「不自動分析」的標的
         if (settings.autoAnalyze === false) continue;
 
         setAutoBatchProgress(`自動分析中 (${i+1}/${tradableSymbols.length}): ${symbol}`);
         
-        const tf = '1y_1d'; 
         let range = '1y'; let interval = '1d';
         
         try {
@@ -2434,7 +2530,18 @@ ${signalRules}
             
             if (chartData && chartData.timestamp) {
               const timestamps = chartData.timestamp; const quote = chartData.indicators.quote[0];
-              let rawPoints = timestamps.map((ts, idx) => ({ date: new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei' }).format(new Date(ts * 1000)), close: quote.close[idx], high: quote.high[idx], low: quote.low[idx], open: quote.open[idx] })).filter(d => d.close != null && d.high != null);
+              let rawPoints = timestamps.map((ts, idx) => {
+                const c = quote.close[idx];
+                const h = quote.high[idx];
+                if (c == null || h == null) return null;
+                return {
+                  date: new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei' }).format(new Date(ts * 1000)),
+                  close: c,
+                  high: h,
+                  low: quote.low[idx] ?? c,
+                  open: quote.open[idx] ?? c
+                };
+              }).filter(Boolean);
               rawPoints.sort((a, b) => new Date(a.date) - new Date(b.date));
               
               const processedData = processTechnicalData(rawPoints);
@@ -2479,15 +2586,20 @@ ${signalRules}
       
       if (chartData && chartData.timestamp) {
         const timestamps = chartData.timestamp; const quote = chartData.indicators.quote[0];
-        let rawPoints = timestamps.map((ts, i) => ({ 
-          date: new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei' }).format(new Date(ts * 1000)), 
-          close: quote.close[i], 
-          high: quote.high[i], 
-          low: quote.low[i], 
-          open: quote.open[i],
-          volume: quote.volume[i] || 0,
-          ts: ts * 1000
-        })).filter(d => d.close != null && d.high != null);
+        let rawPoints = timestamps.map((ts, i) => {
+          const c = quote.close[i];
+          const h = quote.high[i];
+          if (c == null || h == null) return null;
+          return {
+            date: new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei' }).format(new Date(ts * 1000)),
+            close: c,
+            high: h,
+            low: quote.low[i] ?? c,
+            open: quote.open[i] ?? c,
+            volume: quote.volume?.[i] || 0,
+            ts: ts * 1000
+          };
+        }).filter(Boolean);
         
         const manualKLines = JSON.parse(localStorage.getItem('investment_manual_klines') || '{}');
         const symbolManualData = manualKLines[symbol] || {};
@@ -2515,8 +2627,8 @@ ${signalRules}
                 rawPoints[existingIdx] = {
                   ...existingPt,
                   close: price,
-                  high: Math.max(existingPt.high, price),
-                  low: Math.min(existingPt.low, price),
+                  high: Math.max(existingPt.high ?? price, price),
+                  low: Math.min(existingPt.low ?? price, price),
                   isManual: true
                 };
               } else {
@@ -2749,9 +2861,13 @@ ${signalRules}
   const safeHoverIndex = (hoverIndex !== null && hoverIndex >= 0 && hoverIndex < displayChartData.length) ? hoverIndex : null;
   const activeIdx = safeHoverIndex !== null ? safeHoverIndex : Math.max(0, displayChartData.length - 1);
   const activeCandle = displayChartData[activeIdx] || { open: 0, high: 0, low: 0, close: 0, volume: 0, ts: Date.now(), date: '' };
-  const prevC = activeIdx > 0 && displayChartData[activeIdx - 1] ? displayChartData[activeIdx - 1].close : activeCandle.open;
+  const safeOpen = activeCandle.open ?? activeCandle.close ?? 0;
+  const safeHigh = activeCandle.high ?? activeCandle.close ?? 0;
+  const safeLow = activeCandle.low ?? activeCandle.close ?? 0;
+  const safeClose = activeCandle.close ?? 0;
+  const prevC = activeIdx > 0 && displayChartData[activeIdx - 1] ? (displayChartData[activeIdx - 1].close ?? safeOpen) : safeOpen;
   
-  const activeChange = activeCandle.close - prevC;
+  const activeChange = safeClose - prevC;
   const activeChangePercent = prevC > 0 ? (activeChange / prevC) * 100 : 0;
   const activeColorClass = activeChange > 0 ? 'text-red-500' : activeChange < 0 ? 'text-green-500' : 'text-white';
   const activeSign = activeChange > 0 ? '▲ ' : activeChange < 0 ? '▼ ' : '';
@@ -2765,6 +2881,8 @@ ${signalRules}
   const currentMA5 = activeCandle.MA5 || 0;
   const currentMA20 = activeCandle.MA20 || 0;
   const currentMA60 = activeCandle.MA60 || 0;
+  const currentMA120 = activeCandle.MA120 || 0;
+  const currentMA240 = activeCandle.MA240 || 0;
   const currentBBUpper = activeCandle.BBU || 0;
   const currentBBLower = activeCandle.BBL || 0;
   const currentMACD = activeCandle.OSC || 0;
@@ -2772,52 +2890,67 @@ ${signalRules}
   const currentD = activeCandle.D || 50;
   const currentRSI = activeCandle.RSI14 || 50;
 
-  const bias20 = currentMA20 > 0 ? ((activeCandle.close - currentMA20) / currentMA20) * 100 : 0;
-  const stockPrice = currentChartData.length > 0 ? currentChartData[currentChartData.length - 1].close : 0;
+  const bias20 = currentMA20 > 0 ? ((safeClose - currentMA20) / currentMA20) * 100 : 0;
+  const stockPrice = currentChartData.length > 0 ? (currentChartData[currentChartData.length - 1].close ?? 0) : 0;
   const currentVolFilter = getVolatilityFilter(macroData);
+  const currentRiskControls = (() => {
+    const assetInfo = tradableSymbols.find(t => t['標的'] === selectedHistorySymbol);
+    const settings = investmentSettings[selectedHistorySymbol] || { type: 'CORE' };
+    const isCore = settings.type !== 'SATELLITE';
+    const avgCost = assetInfo ? (assetInfo.isUS ? assetInfo.buyPriceRaw : assetInfo.buyPrice) : 0;
+    const latestPt = currentChartData.length > 0 ? currentChartData[currentChartData.length - 1] : null;
+    let earliestBuyDate = null;
+    portfolioData.forEach(item => {
+      if (item['標的'] === selectedHistorySymbol && parseFloat(item['股數']) > 0) {
+        const dStr = normalizeDateStr(item['日期']);
+        if (dStr && (!earliestBuyDate || dStr < earliestBuyDate)) earliestBuyDate = dStr;
+      }
+    });
+    const us10YVal = macroData?.us10Y?.value ?? (usBondYields['10Y'] ? Number(usBondYields['10Y']) : null);
+    return evaluatePositionRiskControls({
+      currentPrice: stockPrice,
+      avgCost,
+      ma60: latestPt?.MA60 ?? null,
+      chartData: currentChartData,
+      earliestBuyDate,
+      us10YVal,
+      isCore
+    });
+  })();
 
-  let bbStatus = "區間內震盪";
-  let bbColor = "text-yellow-400";
-  if (stockPrice > activeCandle.BBU && activeCandle.BBU > 0) {
-    bbStatus = "突破上軌 (強勢)";
-    bbColor = "text-red-500";
-  } else if (stockPrice < activeCandle.BBL && activeCandle.BBL > 0) {
-    bbStatus = "跌破下軌 (弱勢)";
-    bbColor = "text-green-500";
-  } else if (stockPrice > currentMA20) {
-    bbStatus = "中軌之上 (偏多)";
-    bbColor = "text-red-400";
-  } else if (stockPrice < currentMA20) {
-    bbStatus = "中軌之下 (偏空)";
-    bbColor = "text-green-400";
-  }
-
-  const latestChangePercent = currentChartData.length > 1 ? ((currentChartData[currentChartData.length - 1].close - currentChartData[currentChartData.length - 2].close) / currentChartData[currentChartData.length - 2].close) * 100 : 0;
-  const extRatio = Math.min(Math.max(Math.round(50 + latestChangePercent * 3), 20), 80);
+  const bodySize = Math.abs(safeClose - safeOpen);
+  const upperShadow = safeHigh - Math.max(safeOpen, safeClose);
+  const lowerShadow = Math.min(safeOpen, safeClose) - safeLow;
+  const candleRange = safeHigh - safeLow;
+  const extRatio = candleRange > 0 ? Math.round(((safeClose - safeLow) / candleRange) * 100) : (safeClose >= safeOpen ? 60 : 40);
   const intRatio = 100 - extRatio;
-  
-  const bodySize = Math.abs(activeCandle.close - activeCandle.open);
-  const upperShadow = activeCandle.high - Math.max(activeCandle.close, activeCandle.open);
-  const lowerShadow = Math.min(activeCandle.close, activeCandle.open) - activeCandle.low;
-  
-  const isRedK = activeCandle.close >= activeCandle.open;
-  const isLongRed = isRedK && activeCandle.open > 0 && (activeCandle.close - activeCandle.open) / activeCandle.open > 0.03;
-  const isLongBlack = !isRedK && activeCandle.open > 0 && (activeCandle.open - activeCandle.close) / activeCandle.open > 0.03;
-  const hasUpperShadow = upperShadow > bodySize * 2 && upperShadow > (activeCandle.open * 0.01);
-  const hasLowerShadow = lowerShadow > bodySize * 2 && lowerShadow > (activeCandle.open * 0.01);
+  const bbStatus = currentBBUpper > 0 && safeClose >= currentBBUpper
+    ? "觸及上軌"
+    : currentBBLower > 0 && safeClose <= currentBBLower
+      ? "觸及下軌"
+      : safeClose >= currentMA20
+        ? "中軌偏強"
+        : "中軌偏弱";
+  const bbColor = bbStatus === "觸及上軌" ? "text-red-400" : bbStatus === "觸及下軌" ? "text-green-400" : "text-slate-200";
+
+  const isRedK = safeClose >= safeOpen;
+  const isLongRed = isRedK && safeOpen > 0 && (safeClose - safeOpen) / safeOpen > 0.03;
+  const isLongBlack = !isRedK && safeOpen > 0 && (safeOpen - safeClose) / safeOpen > 0.03;
+  const hasUpperShadow = upperShadow > bodySize * 2 && upperShadow > (safeOpen * 0.01);
+  const hasLowerShadow = lowerShadow > bodySize * 2 && lowerShadow > (safeOpen * 0.01);
 
   const last10 = displayChartData.slice(-10);
-  const winDays = last10.filter(d => d.close >= d.open).length;
+  const winDays = last10.filter(d => (d.close ?? 0) >= (d.open ?? d.close ?? 0)).length;
   const winRate = last10.length > 0 ? Math.round((winDays / last10.length) * 100) : 50;
 
-  const volMA5 = displayChartData.length >= 5 ? displayChartData.slice(-5).reduce((acc, curr) => acc + (curr.volume || 0), 0) / 5 : activeCandle.volume;
-  const isVolUp = (activeCandle.volume) > volMA5;
+  const volMA5 = displayChartData.length >= 5 ? displayChartData.slice(-5).reduce((acc, curr) => acc + (curr.volume || 0), 0) / 5 : (activeCandle.volume || 0);
+  const isVolUp = (activeCandle.volume || 0) > volMA5;
 
   let paddedMin = 0, paddedMax = 0, mapPriceY = () => 0;
   if (displayChartData.length > 0) {
-    const allLows = displayChartData.map(d => d.low);
-    const allHighs = displayChartData.map(d => d.high);
-    const validMAs = displayChartData.map(d => [d.MA5, d.MA20, d.MA60, d.BBU, d.BBL]).flat().filter(v => v !== null && v !== undefined);
+    const allLows = displayChartData.map(d => d.low ?? d.close ?? 0);
+    const allHighs = displayChartData.map(d => d.high ?? d.close ?? 0);
+    const validMAs = displayChartData.map(d => [d.MA5, d.MA20, d.MA60, d.MA120, d.MA240, d.BBU, d.BBL]).flat().filter(v => v !== null && v !== undefined && !isNaN(v));
     
     const minPrice = Math.min(...allLows, ...validMAs);
     const maxPrice = Math.max(...allHighs, ...validMAs);
@@ -2827,7 +2960,7 @@ ${signalRules}
     paddedMax = maxPrice + priceRange * 0.05;
     const paddedRange = paddedMax - paddedMin || 1;
     
-    mapPriceY = (val) => 280 - ((val - paddedMin) / paddedRange) * 260;
+    mapPriceY = (val) => 280 - (((val ?? paddedMin) - paddedMin) / paddedRange) * 260;
   }
 
   return (
@@ -2862,7 +2995,6 @@ ${signalRules}
               ))}
             </div>
 
-            {/* 全球總體經濟儀表板 (Macro Dashboard) */}
             {(() => {
               const y10Val = macroData?.us10Y?.value ?? (usBondYields['10Y'] ? Number(usBondYields['10Y']) : null);
               const advice = evaluateMacroAdvice(macroData, y10Val);
@@ -3007,13 +3139,15 @@ ${signalRules}
                 <div className="flex-1 flex items-center justify-center min-h-[400px] bg-slate-800 border border-slate-700 rounded-xl"><div className="flex flex-col items-center"><Loader2 className="w-10 h-10 text-blue-500 animate-spin mb-3" /><span className="text-blue-300">計算技術指標中...</span></div></div>
               ) : currentChartData && currentChartData.length > 0 ? (
                 <>
-                  <Card className="h-[450px] md:h-[500px]" noPadding>
+                  <Card className="h-[470px] md:h-[520px]" noPadding>
                     <div className="flex justify-between items-center p-2 border-b border-slate-700 text-xs bg-slate-900/50 z-10 relative">
-                      <div className="flex gap-4 flex-wrap">
+                      <div className="flex gap-3 sm:gap-4 flex-wrap">
                         <span className="bg-blue-900/50 px-2 py-0.5 border border-blue-700/50 rounded flex items-center gap-1 text-blue-200 shadow-sm">主圖指標</span>
                         <span className="text-yellow-500 font-mono flex items-center">MA5: {currentMA5 > 0 ? currentMA5.toFixed(2) : '--'}</span>
                         <span className="text-cyan-400 font-mono flex items-center">MA20: {currentMA20 > 0 ? currentMA20.toFixed(2) : '--'}</span>
                         <span className="text-purple-400 font-mono flex items-center">MA60: {currentMA60 > 0 ? currentMA60.toFixed(2) : '--'}</span>
+                        <span className="text-blue-500 font-mono flex items-center hidden sm:flex">MA120: {currentMA120 > 0 ? currentMA120.toFixed(2) : '--'}</span>
+                        <span className="text-rose-500 font-mono flex items-center hidden md:flex">MA240: {currentMA240 > 0 ? currentMA240.toFixed(2) : '--'}</span>
                       </div>
                       <div className="hidden md:flex text-slate-400 items-center gap-2">
                         <span className="animate-pulse text-blue-400 opacity-70">💡 滾輪/雙指可縮放，拖曳可平移</span>
@@ -3025,10 +3159,10 @@ ${signalRules}
                         <div className={`border-b border-slate-700 pb-1 mb-1 whitespace-nowrap text-[10px] ${safeHoverIndex !== null ? 'text-blue-400 font-bold' : 'text-slate-300'}`}>
                           {dateStr}
                         </div>
-                        <TextRow label="開" value={activeCandle.open.toFixed(2)} />
-                        <TextRow label="高" value={activeCandle.high.toFixed(2)} valueColor="text-red-500" />
-                        <TextRow label="低" value={activeCandle.low.toFixed(2)} valueColor="text-green-500" />
-                        <TextRow label="收" value={activeCandle.close.toFixed(2)} valueColor={activeColorClass} />
+                        <TextRow label="開" value={safeOpen.toFixed(2)} />
+                        <TextRow label="高" value={safeHigh.toFixed(2)} valueColor="text-red-500" />
+                        <TextRow label="低" value={safeLow.toFixed(2)} valueColor="text-green-500" />
+                        <TextRow label="收" value={safeClose.toFixed(2)} valueColor={activeColorClass} />
                         <TextRow label="量" value={Math.floor((activeCandle.volume||0)/1000).toLocaleString()} valueColor="text-yellow-500" />
                         <div className={`py-1 ${activeColorClass} border-b border-slate-700 mb-1`}>{activeSign}{Math.abs(activeChange).toFixed(2)}</div>
                         
@@ -3042,9 +3176,9 @@ ${signalRules}
                           <div className="mt-2 border-t border-slate-700 pt-2 bg-slate-900/80 -mx-1 px-1.5 pb-1 rounded shadow-inner">
                             <div className="text-[11px] text-purple-400 font-bold mb-1 border-b border-purple-500/30 pb-0.5">💰 投資紀錄</div>
                             <TextRow label="日期" value={String(activeCandle.buyAction['日期'] || '').substring(5)} valueColor="text-white" />
-                            <TextRow label="策略" value={activeCandle.buyAction['策略'] || '單筆'} valueColor="text-white" />
-                            <TextRow label="買價" value={activeCandle.buyAction['價格']} valueColor="text-yellow-400" />
-                            <TextRow label="股數" value={activeCandle.buyAction['股數']} valueColor="text-slate-300" />
+                            <TextRow label="策略" value={String(activeCandle.buyAction['策略'] || '單筆')} valueColor="text-white" />
+                            <TextRow label="買價" value={String(activeCandle.buyAction['價格'] ?? '')} valueColor="text-yellow-400" />
+                            <TextRow label="股數" value={String(activeCandle.buyAction['股數'] ?? '')} valueColor="text-slate-300" />
                           </div>
                         )}
                         
@@ -3112,15 +3246,19 @@ ${signalRules}
 
                             return displayChartData.map((d, i) => {
                               const x = spacing * 0.5 + i * spacing;
-                              const isUpK = d.close >= d.open;
+                              const dClose = d.close ?? 0;
+                              const dOpen = d.open ?? dClose;
+                              const dHigh = d.high ?? Math.max(dOpen, dClose);
+                              const dLow = d.low ?? Math.min(dOpen, dClose);
+                              const isUpK = dClose >= dOpen;
                               const kColor = isUpK ? "#ef4444" : "#22c55e";
                               const osc = d.OSC || 0;
                               const oscColor = osc >= 0 ? "#ef4444" : "#22c55e";
 
                               return (
                                 <g key={i}>
-                                  <line x1={x} y1={mapPriceY(d.high)} x2={x} y2={mapPriceY(d.low)} stroke={kColor} strokeWidth={barW>3?1.5:1} />
-                                  <rect x={x-barW/2} y={mapPriceY(Math.max(d.open, d.close))} width={barW} height={Math.max(1, Math.abs(mapPriceY(d.open) - mapPriceY(d.close)))} fill={kColor} />
+                                  <line x1={x} y1={mapPriceY(dHigh)} x2={x} y2={mapPriceY(dLow)} stroke={kColor} strokeWidth={barW>3?1.5:1} />
+                                  <rect x={x-barW/2} y={mapPriceY(Math.max(dOpen, dClose))} width={barW} height={Math.max(1, Math.abs(mapPriceY(dOpen) - mapPriceY(dClose)))} fill={kColor} />
                                   <rect x={x-barW/2} y={400 - mapVolH(d.volume)} width={barW} height={mapVolH(d.volume)} fill={kColor} opacity="0.5" />
                                   {activeSubChart === 'MACD' && (
                                     <rect x={x-barW/2} y={osc >= 0 ? mapMacdY(osc) : 470} width={barW} height={Math.max(1, Math.abs(mapMacdY(osc) - 470))} fill={oscColor} opacity="0.7" />
@@ -3162,6 +3300,8 @@ ${signalRules}
                                 <path d={buildPath('MA5', mapPriceY)} stroke="#eab308" />
                                 <path d={buildPath('MA20', mapPriceY)} stroke="#22d3ee" />
                                 <path d={buildPath('MA60', mapPriceY)} stroke="#c084fc" />
+                                <path d={buildPath('MA120', mapPriceY)} stroke="#3b82f6" />
+                                <path d={buildPath('MA240', mapPriceY)} stroke="#f43f5e" />
                                 
                                 {activeSubChart === 'MACD' && (
                                   <>
@@ -3202,12 +3342,13 @@ ${signalRules}
                           {safeHoverIndex !== null && displayChartData[safeHoverIndex] && (() => {
                               const spacing = 800 / Math.max(displayChartData.length, 1);
                               const x = spacing * 0.5 + safeHoverIndex * spacing;
-                              const y = mapPriceY(displayChartData[safeHoverIndex].close);
+                              const hCandle = displayChartData[safeHoverIndex];
+                              const y = mapPriceY(hCandle.close ?? 0);
                               return (
                                 <g>
                                   <line x1={x} y1="0" x2={x} y2="520" stroke="#94a3b8" strokeWidth="1" strokeDasharray="3 3" opacity="0.8" />
                                   <line x1="0" y1={y} x2="800" y2={y} stroke="#94a3b8" strokeWidth="1" strokeDasharray="3 3" opacity="0.8" />
-                                  <circle cx={x} cy={y} r="3" fill={displayChartData[safeHoverIndex].close >= displayChartData[safeHoverIndex].open ? "#ef4444" : "#22c55e"} />
+                                  <circle cx={x} cy={y} r="3" fill={(hCandle.close ?? 0) >= (hCandle.open ?? hCandle.close ?? 0) ? "#ef4444" : "#22c55e"} />
                                 </g>
                               );
                           })()}
@@ -3241,14 +3382,25 @@ ${signalRules}
                       </div>
                     </div>
 
-                    <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-2 px-2 py-1.5 border-t border-slate-700/50 text-[10px] text-slate-400 bg-slate-900/50">
-                      <span className="font-semibold text-slate-300">圖例說明:</span>
-                      {Object.entries(STRATEGY_CONFIG).map(([key, config]) => key === 'default' ? null : (
-                        <div key={key} className="flex items-center">
-                          <svg width="14" height="14" className="mr-1 overflow-visible">{renderShape(config.shape, 7, 7, config.color, 4)}</svg>
-                          {String(config.label)}
-                        </div>
-                      ))}
+                    <div className="flex flex-col gap-1.5 px-3 py-2 border-t border-slate-700/50 text-[10px] text-slate-400 bg-slate-900/50">
+                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                        <span className="font-semibold text-slate-300">主圖線型說明:</span>
+                        <span className="flex items-center"><span className="inline-block w-3 h-0.5 bg-[#eab308] mr-1"></span>MA5(週)</span>
+                        <span className="flex items-center"><span className="inline-block w-3 h-0.5 bg-[#22d3ee] mr-1"></span>MA20(月)</span>
+                        <span className="flex items-center"><span className="inline-block w-3 h-0.5 bg-[#c084fc] mr-1"></span>MA60(季)</span>
+                        <span className="flex items-center"><span className="inline-block w-3 h-0.5 bg-[#3b82f6] mr-1"></span>MA120(半年)</span>
+                        <span className="flex items-center"><span className="inline-block w-3 h-0.5 bg-[#f43f5e] mr-1"></span>MA240(年)</span>
+                        <span className="flex items-center"><span className="inline-block w-3 h-0.5 border-t border-dashed border-[#8b5cf6] mr-1"></span>布林帶</span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                        <span className="font-semibold text-slate-300">過往交易策略:</span>
+                        {Object.entries(STRATEGY_CONFIG).map(([key, config]) => key === 'default' ? null : (
+                          <div key={key} className="flex items-center">
+                            <svg width="14" height="14" className="mr-1 overflow-visible">{renderShape(config.shape, 7, 7, config.color, 4)}</svg>
+                            {String(config.label)}
+                          </div>
+                        ))}
+                      </div>
                     </div>
                   </Card>
 
@@ -3411,7 +3563,6 @@ ${signalRules}
                           </div>
                         </div>
 
-                        {/* 動態波動度金字塔加碼價位參考 */}
                         <div className={`px-2.5 py-1.5 rounded border text-[10px] md:text-xs flex flex-wrap items-center justify-between gap-2 ${currentVolFilter.isHighVol ? 'bg-red-950/40 border-red-500/40 text-red-200' : 'bg-slate-900/60 border-slate-700 text-slate-300'}`}>
                           <span className="font-semibold">
                             {currentVolFilter.isHighVol
@@ -3423,6 +3574,34 @@ ${signalRules}
                             <span>S2(-{currentVolFilter.adjustedTiers[1]}%): <b className="text-amber-300">{(stockPrice * (1 - currentVolFilter.adjustedTiers[1] / 100)).toFixed(2)}</b></span>
                             <span>S3(-{currentVolFilter.adjustedTiers[2]}%): <b className="text-amber-300">{(stockPrice * (1 - currentVolFilter.adjustedTiers[2] / 100)).toFixed(2)}</b></span>
                           </div>
+                        </div>
+
+                        <div className={`px-2.5 py-1.5 rounded border text-[10px] md:text-xs flex flex-col gap-1 ${currentRiskControls.isTrailingStopExitAll || currentRiskControls.isEmergencyExit ? 'bg-rose-950/60 border-rose-500/70 text-rose-200' : (currentRiskControls.isTrailingStopReduce50 || currentRiskControls.isAddOnFrozen) ? 'bg-amber-950/50 border-amber-500/50 text-amber-200' : 'bg-slate-900/60 border-slate-700 text-slate-300'}`}>
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-semibold">
+                              {currentRiskControls.isAddOnFrozen
+                                ? `🧊 加碼1/2已凍結 (10Y美債 ${currentRiskControls.us10YVal.toFixed(2)}% > 4.5% 且破MA60)`
+                                : `📌 高利率風控：10Y美債 ${currentRiskControls.us10YVal !== null ? currentRiskControls.us10YVal.toFixed(2) + '%' : '--'}｜衛星硬停損 ${currentRiskControls.hardStopThreshold}%`}
+                            </span>
+                            <span className="font-mono">
+                              {currentRiskControls.isTrailingStopArmed ? (
+                                <span className={currentRiskControls.isTrailingStopExitAll ? 'text-rose-300 font-bold' : currentRiskControls.isTrailingStopReduce50 ? 'text-amber-300 font-bold' : 'text-emerald-300'}>
+                                  🎯 移動鎖利已啟動 (曾賺 +{currentRiskControls.peakRoiPct.toFixed(1)}%｜回撤 {Math.abs(currentRiskControls.waveDrawdownPct).toFixed(1)}%)
+                                </span>
+                              ) : (
+                                <span className="text-slate-400">
+                                  移動鎖利待命 (最高 {currentRiskControls.peakRoiPct !== null ? `${currentRiskControls.peakRoiPct >= 0 ? '+' : ''}${currentRiskControls.peakRoiPct.toFixed(1)}%` : '--'} / 達+35%啟動{currentRiskControls.trailingArmPrice > 0 ? `≈${currentRiskControls.trailingArmPrice.toFixed(2)}` : ''})
+                                </span>
+                              )}
+                            </span>
+                          </div>
+                          {currentRiskControls.isTrailingStopArmed && (
+                            <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] border-t border-slate-700/60 pt-1">
+                              <span>波段高點: <b className="text-white">{currentRiskControls.wavePeakPrice.toFixed(2)}</b></span>
+                              <span>第一道50%減碼(-12%): <b className="text-amber-300">{currentRiskControls.trailingReducePrice.toFixed(2)}</b></span>
+                              <span>全數出清(-18%): <b className="text-rose-400">{currentRiskControls.trailingExitAllPrice.toFixed(2)}</b></span>
+                            </div>
+                          )}
                         </div>
                       </div>
                     </Card>
@@ -3788,32 +3967,32 @@ ${signalRules}
                     ))}
                   </select>
                 </div>
-                <p className="mt-1 text-xs text-slate-500 ml-7">* 預設使用 Gemini 3.7 Flash 穩定版模型。</p>
+                <p className="mt-1 text-xs text-slate-500 ml-7">* 預設使用 Gemini 3.7 Flash 穩定版模型（含自動備援切換）。</p>
               </div>
 
               <div className="pt-4 border-t border-slate-700 mt-4">
-            <h4 className="text-sm font-semibold text-slate-300 mb-2 flex items-center">
-              <Cloud className="w-4 h-4 mr-2 text-blue-400" /> 雲端自動排程與表單雙向同步
-            </h4>
-            <div className="mb-4 flex items-center justify-between bg-slate-900/50 p-3 rounded-md border border-slate-600">
-              <div>
-                <label className="block text-sm font-medium text-slate-300">啟用網頁端背景定時分析</label>
-                <p className="text-[10px] text-slate-500 mt-1">每日 08:30 與 12:00 自動執行。若您已部署 GAS 雲端腳本，建議<span className="text-yellow-400 font-bold ml-1">關閉</span>此項以免雙邊重複執行浪費額度。</p>
-              </div>
-              <button
-                onClick={() => {
-                  const newVal = !enableWebAutoAnalysis;
-                  setEnableWebAutoAnalysis(newVal);
-                  localStorage.setItem('enable_web_auto_analysis', String(newVal));
-                  setToast(newVal ? "✅ 已啟用網頁端定時分析" : "⏸️ 已關閉網頁端定時分析，交由雲端 GAS 執行");
-                }}
-                className={`w-12 h-6 rounded-full transition-colors relative flex-shrink-0 ${enableWebAutoAnalysis ? 'bg-blue-600' : 'bg-slate-600'}`}
-              >
-                <div className={`absolute top-1 left-1 w-4 h-4 bg-white rounded-full transition-transform ${enableWebAutoAnalysis ? 'translate-x-6' : 'translate-x-0'}`} />
-              </button>
-            </div>
-            <div className="mb-3">
-              <label className="block text-xs text-slate-400 mb-1">「AI_分析報告」分頁 CSV 連結 或 試算表共用連結</label>
+                <h4 className="text-sm font-semibold text-slate-300 mb-2 flex items-center">
+                  <Cloud className="w-4 h-4 mr-2 text-blue-400" /> 雲端自動排程與表單雙向同步
+                </h4>
+                <div className="mb-4 flex items-center justify-between bg-slate-900/50 p-3 rounded-md border border-slate-600">
+                  <div>
+                    <label className="block text-sm font-medium text-slate-300">啟用網頁端背景定時分析</label>
+                    <p className="text-[10px] text-slate-500 mt-1">每日 08:30 與 12:00 自動執行。若您已部署 GAS 雲端腳本，建議<span className="text-yellow-400 font-bold ml-1">關閉</span>此項以免雙邊重複執行浪費額度。</p>
+                  </div>
+                  <button
+                    onClick={() => {
+                      const newVal = !enableWebAutoAnalysis;
+                      setEnableWebAutoAnalysis(newVal);
+                      localStorage.setItem('enable_web_auto_analysis', String(newVal));
+                      setToast(newVal ? "✅ 已啟用網頁端定時分析" : "⏸️ 已關閉網頁端定時分析，交由雲端 GAS 執行");
+                    }}
+                    className={`w-12 h-6 rounded-full transition-colors relative flex-shrink-0 ${enableWebAutoAnalysis ? 'bg-blue-600' : 'bg-slate-600'}`}
+                  >
+                    <div className={`absolute top-1 left-1 w-4 h-4 bg-white rounded-full transition-transform ${enableWebAutoAnalysis ? 'translate-x-6' : 'translate-x-0'}`} />
+                  </button>
+                </div>
+                <div className="mb-3">
+                  <label className="block text-xs text-slate-400 mb-1">「AI_分析報告」分頁 CSV 連結 或 試算表共用連結</label>
                   <input
                     type="text"
                     value={reportSheetUrl}
@@ -3841,7 +4020,6 @@ ${signalRules}
               </button>
             </div>
             
-            {/* System Logs */}
             <div className="pt-4 border-t border-slate-700 mt-8">
               <h4 className="text-sm font-semibold text-slate-300 mb-2 flex items-center">
                 <Activity className="w-4 h-4 mr-2 text-slate-400" /> 系統執行日誌 (Logs)
