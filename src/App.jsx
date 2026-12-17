@@ -2174,7 +2174,6 @@ const App = () => {
             byDate[rtDate] = { date: rtDate, close: price, high: Math.max(byDate[rtDate]?.high || price, price) };
           }
           const series = Object.keys(byDate).sort().map(k => byDate[k]);
-​
           if (mode === 'tnx') {
             const prev5 = series.length >= 6 ? series[series.length - 6].close : (series.length >= 2 ? series[0].close : price);
             const roc5dBps = parseFloat(((price - prev5) * 100).toFixed(1));
