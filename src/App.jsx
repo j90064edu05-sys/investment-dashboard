@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 
 /**
- * Alpha 投資戰情室 V57.1 (三類標的策略統一版 × 右側確認 × 殖利率ROC × 動態利差補償 × ATR動態停損與分層鎖利)
+ * Alpha 投資戰情室 V57.2 (三類標的策略統一版 × 右側確認 × 殖利率ROC × 動態利差補償 × ATR動態停損與分層鎖利)
  * 
  * [核心功能總覽]
  * 1. 標的策略分類：支援「市值型核心 (MARKET_CORE)」、「債券型核心 (BOND_CORE)」、「主題型衛星 (THEME_SATELLITE)」自動識別與手動覆寫。
@@ -599,7 +599,15 @@ const EconomicCycleDashboard = ({ macroData, advice, macroLoading, onRefresh, yi
           正在載入全球總體經濟與景氣指標...
         </div>
       ) : (
-        <div className="space-y-4">
+        <div className="space-y-4" >
+		{(!macroData?.fedRate || !macroData?.usUnrate || !macroData?.usCpiYoY || !macroData?.spread10Y2Y) && !macroLoading && (
+            <div className="bg-amber-950/50 border border-amber-500/50 rounded-xl px-3.5 py-2 text-xs text-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <span>⚠️ 部分美國總經指標（如 Fed／失業率）尚未取得，建議於「設定」填入 GAS 網址或點擊右側重新補抓。</span>
+              <button onClick={onRefresh} className="px-2.5 py-1 rounded bg-amber-600/80 hover:bg-amber-600 text-white font-semibold shrink-0 self-start sm:self-auto">
+                重新補抓
+              </button>
+            </div>
+          )}
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-6 items-center">
             <div className="lg:col-span-6 flex flex-col items-center justify-center bg-[#0d1a33]/80 border border-slate-600/50 rounded-xl p-4 sm:p-5 overflow-hidden">
               <div className="text-sm sm:text-base font-bold text-slate-200 mb-2 tracking-wider">景氣循環定位</div>
@@ -1914,6 +1922,339 @@ const App = () => {
   }, []);
 
   const fetchMacroData = useCallback(async (forceRefresh = false, customGasUrl = '') => {
+    const today = getTodayDate();
+    // 修正 V57.2 快取污染：必須 4 項 FRED 指標皆齊全才視為完整快取
+    const hasCompleteFredData = (d) => !!(d && d.fedRate && d.usCpiYoY && d.usUnrate && d.spread10Y2Y);
+    const hasExtendedMetrics = (d) => !!(d && d.us10Y?.roc5dBps !== undefined && d.spread10Y2Y?.delta5dBps !== undefined);
+
+    let lastValid = {};
+    try { lastValid = JSON.parse(localStorage.getItem('alpha_macro_last_valid') || '{}') || {}; } catch (e) { lastValid = {}; }
+
+    if (forceRefresh) {
+      try { localStorage.removeItem('alpha_macro_data_cache'); } catch (e) {}
+    } else {
+      try {
+        const cached = JSON.parse(localStorage.getItem('alpha_macro_data_cache') || 'null');
+        if (cached && cached.cacheDate === today && cached.data && hasCompleteFredData(cached.data) && hasExtendedMetrics(cached.data)) {
+          setMacroData(cached.data);
+          return cached.data;
+        }
+      } catch (e) {}
+    }
+
+    setMacroLoading(true);
+    try {
+      let gasResult = null;
+      let sheetResult = null;
+      let dataSource = '前端直抓';
+
+      // 【第 1 層】優先從 GAS 雲端代理抓取（免 CORS，含 12 秒超時防手機卡死）
+      const targetGasUrl = (customGasUrl || gasWebAppUrl || localStorage.getItem('gas_webapp_url') || '').trim();
+      if (targetGasUrl) {
+        try {
+          const controller = new AbortController();
+          const tid = setTimeout(() => controller.abort(), 12000);
+          const gasMacroUrl = targetGasUrl + (targetGasUrl.includes('?') ? '&' : '?') + `action=GET_MACRO${forceRefresh ? '&force=true' : ''}&_t=${Date.now()}`;
+          const res = await fetch(gasMacroUrl, { method: 'GET', credentials: 'omit', cache: 'no-store', redirect: 'follow', signal: controller.signal });
+          clearTimeout(tid);
+          if (res.ok) {
+            const json = await res.json();
+            if (json && json.status === 'success' && json.macro) {
+              gasResult = json.macro;
+              dataSource = 'GAS 雲端';
+              if (gasResult.isYieldRocPaused !== undefined) {
+                persistYieldRocState(Boolean(gasResult.isYieldRocPaused));
+              }
+              if (hasCompleteFredData(gasResult) && hasExtendedMetrics(gasResult)) {
+                const enrichedGas = { ...gasResult, _source: dataSource };
+                setMacroData(enrichedGas);
+                localStorage.setItem('alpha_macro_data_cache', JSON.stringify({ cacheDate: today, data: enrichedGas }));
+                localStorage.setItem('alpha_macro_last_valid', JSON.stringify(enrichedGas));
+                setMacroLoading(false);
+                return enrichedGas;
+              }
+            }
+          }
+        } catch (e) {
+          console.warn('[Macro] GAS GET_MACRO 逾時或失敗，切換至試算表備援:', e.message);
+        }
+      }
+
+      // 【第 2 層】Google 試算表「AI_總經數據」分頁備援（手機免設 GAS 也能秒讀！）
+      if (!hasCompleteFredData(gasResult)) {
+        try {
+          const savedSheetUrl = (sheetUrl || localStorage.getItem('investment_sheet_url') || '').trim();
+          const savedReportUrl = (reportSheetUrl || localStorage.getItem('investment_report_sheet_url') || '').trim();
+          const sheetId = extractSpreadsheetId(savedReportUrl) || extractSpreadsheetId(savedSheetUrl);
+          if (sheetId) {
+            const macroSheetCsvUrl = `https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:csv&headers=1&sheet=${encodeURIComponent('AI_總經數據')}&_t=${Date.now()}`;
+            let csvText = null;
+            try {
+              const controller = new AbortController();
+              const tid = setTimeout(() => controller.abort(), 7000);
+              const r = await fetch(macroSheetCsvUrl, { method: 'GET', credentials: 'omit', cache: 'no-store', signal: controller.signal });
+              clearTimeout(tid);
+              if (r.ok) csvText = await r.text();
+            } catch (e) {}
+            if (!csvText || String(csvText).trim().toLowerCase().startsWith('<html')) {
+              csvText = await smartFetch(macroSheetCsvUrl, 'text', 6000);
+            }
+            if (csvText && !String(csvText).trim().toLowerCase().startsWith('<html')) {
+              const Papa = await loadPapaParse();
+              const parsedCsv = Papa.parse(csvText, { header: true, skipEmptyLines: true });
+              const firstRow = parsedCsv?.data?.[0];
+              if (firstRow && firstRow['JSON_PAYLOAD']) {
+                const payloadObj = JSON.parse(firstRow['JSON_PAYLOAD']);
+                if (payloadObj && typeof payloadObj === 'object') {
+                  sheetResult = payloadObj;
+                  if (dataSource === '前端直抓') dataSource = '試算表快取';
+                  if (sheetResult.isYieldRocPaused !== undefined) {
+                    persistYieldRocState(Boolean(sheetResult.isYieldRocPaused));
+                  }
+                }
+              }
+            }
+          }
+        } catch (e) {
+          console.warn('[Macro] 讀取 AI_總經數據 分頁失敗:', e.message);
+        }
+      }
+
+      const preMerged = {
+        fedRate: gasResult?.fedRate || sheetResult?.fedRate || null,
+        usCpiYoY: gasResult?.usCpiYoY || sheetResult?.usCpiYoY || null,
+        usUnrate: gasResult?.usUnrate || sheetResult?.usUnrate || null,
+        spread10Y2Y: gasResult?.spread10Y2Y || sheetResult?.spread10Y2Y || null,
+        us10Y: gasResult?.us10Y || sheetResult?.us10Y || null,
+        vix: gasResult?.vix || sheetResult?.vix || null,
+        dxy: gasResult?.dxy || sheetResult?.dxy || null,
+        twii: gasResult?.twii || sheetResult?.twii || null
+      };
+
+      // 【第 3 層】僅針對仍缺失的指標執行前端補抓（縮短超時、記憶可用 Proxy、併發抓取）
+      const startYear = new Date().getFullYear() - 2;
+      let preferredProxyName = null;
+
+      const fetchNyFedEffr = async () => {
+        const effrUrl = 'https://markets.newyorkfed.org/api/rates/unsecured/effr/last/1.json';
+        const parseEffr = (json) => {
+          const row = json?.refRates?.[0];
+          if (!row || row.percentRate == null) return null;
+          const val = parseFloat(row.percentRate);
+          return !isNaN(val) ? { value: parseFloat(val.toFixed(2)), date: row.effectiveDate || '', source: 'NYFed' } : null;
+        };
+        try {
+          const controller = new AbortController();
+          const tid = setTimeout(() => controller.abort(), 4500);
+          const res = await fetch(effrUrl, { method: 'GET', credentials: 'omit', cache: 'no-store', signal: controller.signal });
+          clearTimeout(tid);
+          if (res.ok) {
+            const parsed = parseEffr(await res.json());
+            if (parsed) return parsed;
+          }
+        } catch (e) {}
+        try {
+          const proxied = await smartFetch(effrUrl, 'json', 5500);
+          return parseEffr(proxied);
+        } catch (e) { return null; }
+      };
+
+      const fetchFred = async (seriesId, mode = 'latest') => {
+        const cleanFredUrl = `https://fred.stlouisfed.org/graph/fredgraph.csv?id=${encodeURIComponent(seriesId)}&cosd=${startYear}-01-01`;
+        const encoded = encodeURIComponent(cleanFredUrl);
+        const cb = Date.now();
+        let proxyList = [
+          { name: 'allorigins-raw', url: `https://api.allorigins.win/raw?url=${encoded}&disableCache=true&_cb=${cb}`, type: 'raw' },
+          { name: 'codetabs', url: `https://api.codetabs.com/v1/proxy?quest=${encoded}&_cb=${cb}`, type: 'raw' },
+          { name: 'allorigins-get', url: `https://api.allorigins.win/get?url=${encoded}&disableCache=true&_cb=${cb}`, type: 'wrapper' },
+          { name: 'corsproxy.io', url: `https://corsproxy.io/?url=${encoded}`, type: 'raw' },
+          { name: 'cors.lol', url: `https://api.cors.lol/?url=${encoded}`, type: 'raw' }
+        ];
+
+        try {
+          const customProxy = localStorage.getItem('custom_proxy_url');
+          if (customProxy && customProxy.trim() !== '') {
+            const pUrl = customProxy.trim();
+            const finalUrl = pUrl.includes('?') ? (pUrl.endsWith('=') ? pUrl + encoded : pUrl + '&url=' + encoded) : pUrl + '?url=' + encoded;
+            proxyList.unshift({ name: '自訂 Proxy', url: finalUrl, type: 'raw' });
+          }
+        } catch (e) {}
+
+        // 若前一條指標已有成功節點，將其排至最優先避免重複超時
+        if (preferredProxyName) {
+          const idx = proxyList.findIndex(p => p.name === preferredProxyName);
+          if (idx > 0) {
+            const [best] = proxyList.splice(idx, 1);
+            proxyList.unshift(best);
+          }
+        }
+
+        const parseFredCsv = (rawText) => {
+          if (!rawText || typeof rawText !== 'string') return null;
+          const trimmed = rawText.trim();
+          if (!trimmed || trimmed.startsWith('<')) return null;
+          const lines = trimmed.split(/\r?\n/);
+          if (lines.length < 2) return null;
+          const valid = [];
+          for (let i = 1; i < lines.length; i++) {
+            const parts = lines[i].split(',');
+            if (parts.length >= 2) {
+              const rawVal = parts[1].trim();
+              if (rawVal === '' || rawVal === '.') continue;
+              const val = parseFloat(rawVal);
+              if (!isNaN(val)) valid.push({ date: parts[0].trim(), value: val });
+            }
+          }
+          if (valid.length === 0) return null;
+          const latest = valid[valid.length - 1];
+
+          if (mode === 'yoy' && valid.length >= 13) {
+            const prevYear = valid[valid.length - 13];
+            const yoy = ((latest.value - prevYear.value) / prevYear.value) * 100;
+            return { value: parseFloat(yoy.toFixed(2)), date: latest.date };
+          }
+          if (mode === 'spread') {
+            const idx5 = Math.max(0, valid.length - 6);
+            const prev5 = valid[idx5];
+            const delta5dBps = parseFloat(((latest.value - prev5.value) * 100).toFixed(1));
+            return { value: parseFloat(latest.value.toFixed(2)), date: latest.date, prev5dValue: parseFloat(prev5.value.toFixed(2)), delta5dBps };
+          }
+          if (mode === 'unrate') {
+            let sahmValue = null;
+            let isSahmTriggered = false;
+            if (valid.length >= 15) {
+              const avg3 = (idx) => (valid[idx].value + valid[idx - 1].value + valid[idx - 2].value) / 3;
+              const cur3m = avg3(valid.length - 1);
+              let minPrior12 = Infinity;
+              for (let j = valid.length - 2; j >= Math.max(2, valid.length - 13); j--) {
+                const a = avg3(j);
+                if (a < minPrior12) minPrior12 = a;
+              }
+              if (minPrior12 < Infinity) {
+                sahmValue = parseFloat((cur3m - minPrior12).toFixed(2));
+                isSahmTriggered = sahmValue >= 0.50;
+              }
+            }
+            return { value: parseFloat(latest.value.toFixed(2)), date: latest.date, sahmValue, isSahmTriggered };
+          }
+          return { value: parseFloat(latest.value.toFixed(2)), date: latest.date };
+        };
+
+        for (const proxy of proxyList) {
+          try {
+            const controller = new AbortController();
+            const tid = setTimeout(() => controller.abort(), 5000);
+            const res = await fetch(proxy.url, { method: 'GET', credentials: 'omit', cache: 'no-store', signal: controller.signal });
+            const text = await res.text();
+            clearTimeout(tid);
+            if (!res.ok) continue;
+            let csvText = text;
+            if (proxy.type === 'wrapper') {
+              const wrapper = JSON.parse(text);
+              if (wrapper.status && wrapper.status.http_code >= 400) continue;
+              csvText = wrapper.contents || '';
+            }
+            const parsed = parseFredCsv(csvText);
+            if (parsed) {
+              preferredProxyName = proxy.name;
+              return parsed;
+            }
+          } catch (e) {}
+        }
+        return null;
+      };
+
+      const fetchYahooMacro = async (sym, mode = 'basic') => {
+        try {
+          const range = (mode === 'tnx' || mode === 'vix') ? '1mo' : '5d';
+          const json = await smartFetch(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(sym)}?interval=1d&range=${range}`, 'json', 6000);
+          const result = json?.chart?.result?.[0];
+          const meta = result?.meta;
+          if (!meta || meta.regularMarketPrice == null) return null;
+          const price = parseFloat(meta.regularMarketPrice);
+          const prev = meta.chartPreviousClose ?? meta.previousClose ?? price;
+          const changePct = prev > 0 ? ((price - prev) / prev) * 100 : 0;
+
+          const timestamps = result?.timestamp || [];
+          const quote = result?.indicators?.quote?.[0] || {};
+          const byDate = {};
+          for (let i = 0; i < timestamps.length; i++) {
+            const c = quote.close?.[i];
+            if (c == null || isNaN(c)) continue;
+            const dStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei' }).format(new Date(timestamps[i] * 1000));
+            const h = quote.high?.[i] != null ? quote.high[i] : c;
+            byDate[dStr] = { date: dStr, close: c, high: h };
+          }
+          if (meta.regularMarketTime) {
+            const rtDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei' }).format(new Date(meta.regularMarketTime * 1000));
+            byDate[rtDate] = { date: rtDate, close: price, high: Math.max(byDate[rtDate]?.high || price, price) };
+          }
+          const series = Object.keys(byDate).sort().map(k => byDate[k]);
+
+          if (mode === 'tnx') {
+            const prev5 = series.length >= 6 ? series[series.length - 6].close : (series.length >= 2 ? series[0].close : price);
+            const roc5dBps = parseFloat(((price - prev5) * 100).toFixed(1));
+            return { value: parseFloat(price.toFixed(2)), changePct: parseFloat(changePct.toFixed(2)), prev5dValue: parseFloat(prev5.toFixed(2)), roc5dBps };
+          }
+          if (mode === 'vix') {
+            const recent20 = series.slice(-20);
+            const peak20d = recent20.length > 0 ? Math.max(...recent20.map(d => d.high || d.close), price) : price;
+            const retreatPct = peak20d > 0 ? parseFloat((((price - peak20d) / peak20d) * 100).toFixed(2)) : 0;
+            return { value: parseFloat(price.toFixed(2)), changePct: parseFloat(changePct.toFixed(2)), peak20d: parseFloat(peak20d.toFixed(2)), retreatPct };
+          }
+          return { value: parseFloat(price.toFixed(2)), changePct: parseFloat(changePct.toFixed(2)) };
+        } catch (e) { return null; }
+      };
+
+      const [fedRate, usCpiYoY, usUnrate, spread10Y2Y, us10Y, vix, dxy, twii] = await Promise.all([
+        preMerged.fedRate ? Promise.resolve(preMerged.fedRate) : fetchNyFedEffr().then(r => r || fetchFred('FEDFUNDS', 'latest')),
+        preMerged.usCpiYoY ? Promise.resolve(preMerged.usCpiYoY) : fetchFred('CPIAUCSL', 'yoy'),
+        (preMerged.usUnrate && preMerged.usUnrate.sahmValue !== undefined) ? Promise.resolve(preMerged.usUnrate) : fetchFred('UNRATE', 'unrate'),
+        (preMerged.spread10Y2Y && preMerged.spread10Y2Y.delta5dBps !== undefined) ? Promise.resolve(preMerged.spread10Y2Y) : fetchFred('T10Y2Y', 'spread'),
+        (preMerged.us10Y && preMerged.us10Y.roc5dBps !== undefined) ? Promise.resolve(preMerged.us10Y) : fetchYahooMacro('^TNX', 'tnx'),
+        (preMerged.vix && preMerged.vix.peak20d !== undefined) ? Promise.resolve(preMerged.vix) : fetchYahooMacro('^VIX', 'vix'),
+        preMerged.dxy ? Promise.resolve(preMerged.dxy) : fetchYahooMacro('DX-Y.NYB', 'basic'),
+        preMerged.twii ? Promise.resolve(preMerged.twii) : fetchYahooMacro('^TWII', 'basic')
+      ]);
+
+      const updatedAt = new Intl.DateTimeFormat('sv-SE', {
+        timeZone: 'Asia/Taipei', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit'
+      }).format(new Date());
+
+      const result = {
+        updatedAt,
+        _source: dataSource,
+        fedRate: fedRate || lastValid.fedRate || null,
+        usCpiYoY: usCpiYoY || lastValid.usCpiYoY || null,
+        usUnrate: usUnrate || lastValid.usUnrate || null,
+        spread10Y2Y: spread10Y2Y || lastValid.spread10Y2Y || null,
+        us10Y: us10Y || lastValid.us10Y || null,
+        vix: vix || lastValid.vix || null,
+        dxy: dxy || lastValid.dxy || null,
+        twii: twii || lastValid.twii || null
+      };
+
+      setMacroData(result);
+      const nextValid = { ...lastValid };
+      ['fedRate', 'usCpiYoY', 'usUnrate', 'spread10Y2Y', 'us10Y', 'vix', 'dxy', 'twii'].forEach(k => {
+        if (result[k]) nextValid[k] = result[k];
+      });
+      nextValid.updatedAt = updatedAt;
+      nextValid._source = dataSource;
+      localStorage.setItem('alpha_macro_last_valid', JSON.stringify(nextValid));
+
+      // 只有 4 項 FRED 指標全部齊全才寫入當日完整快取，避免殘缺資料鎖死整天
+      if (hasCompleteFredData(result)) {
+        localStorage.setItem('alpha_macro_data_cache', JSON.stringify({ cacheDate: today, data: result }));
+      }
+      return result;
+    } catch (e) {
+      return null;
+    } finally {
+      setMacroLoading(false);
+    }
+  }, [gasWebAppUrl, sheetUrl, reportSheetUrl, persistYieldRocState]);
+  
     const today = getTodayDate();
     const hasFredData = (d) => !!(d && (d.fedRate || d.usCpiYoY || d.usUnrate || d.spread10Y2Y));
     const hasExtendedMetrics = (d) => !!(d && d.us10Y?.roc5dBps !== undefined && d.spread10Y2Y?.delta5dBps !== undefined);
@@ -3327,7 +3668,7 @@ ${signalRules}
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex items-center justify-between h-16">
           <div className="flex items-center">
             <div className="bg-blue-600 p-2 rounded-lg"><TrendingUp className="h-6 w-6 text-white" /></div>
-            <span className="ml-3 text-xl font-bold tracking-wider">Alpha 投資戰情室 <span className="text-xs font-mono text-blue-400 bg-blue-950/60 px-2 py-0.5 rounded border border-blue-500/30 ml-1">V57.1</span></span>
+            <span className="ml-3 text-xl font-bold tracking-wider">Alpha 投資戰情室 <span className="text-xs font-mono text-blue-400 bg-blue-950/60 px-2 py-0.5 rounded border border-blue-500/30 ml-1">V57.2</span></span>
             {usdRate !== 1 && <span className="ml-4 text-xs bg-slate-700 px-2 py-1 rounded text-slate-300 flex items-center"><Globe className="w-3 h-3 mr-1"/> USD/TWD: {usdRate.toFixed(2)}</span>}
           </div>
           <div className="flex space-x-4">{['overview', 'history', 'chat', 'holdings', 'config'].map(tab => (<button key={tab} onClick={() => setActiveTab(tab)} className={`px-3 py-2 rounded-md text-sm font-medium transition-colors ${activeTab === tab ? 'bg-slate-900 text-blue-400' : 'text-slate-300 hover:bg-slate-700'}`}>{tab === 'overview' ? '資產總覽' : tab === 'history' ? '歷史走勢' : tab === 'chat' ? 'AI 助理' : tab === 'holdings' ? '持股明細' : '設定'}</button>))}</div>
@@ -3363,6 +3704,11 @@ ${signalRules}
                   onRefresh={() => fetchMacroData(true)}
                   yieldRocPaused={yieldRocPaused}
                 />
+				<p className="text-xs text-slate-400 mt-1">
+					台股加權：{macroData?.twii?.value ? macroData.twii.value.toLocaleString() : '--'}
+					{macroData?.updatedAt ? ` ｜ 更新時間：${macroData.updatedAt}` : ''}
+					{macroData?._source ? ` ｜ 來源：${macroData._source}` : ''}
+				</p>
               );
             })()}
 
