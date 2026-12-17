@@ -282,260 +282,6 @@ const detectTrailingTierFromText = (rawDirection, rawStrategy) => {
   };
 };
 
-// V58-A：移動加權平均帳本閉環引擎（與 GAS buildLedgerMapForGas 100% 同步）
-const computePortfolioLedger = (rows = [], pricesMap = {}, extraMap = {}, feeDiscount = 1) => {
-  const currentUsdRate = pricesMap['TWD=X'] || 30;
-  const currentMonthPrefix = getTodayDate().substring(0, 7);
-  const bySymbol = new Map();
-
-  rows.forEach((item, index) => {
-    const symbol = String(item['標的'] || '').trim();
-    if (!symbol) return;
-    const rawDate = normalizeDateStr(item['日期']);
-    const rawDir = item['方向'] ?? item['交易方向'] ?? item['買賣'] ?? item['動作'] ?? '';
-    const strat = String(item['策略'] || '').trim();
-    const rawShares = parseFloat(item['股數']) || 0;
-    const priceRaw = Math.abs(parseFloat(item['價格']) || 0);
-    const amountRaw = Math.abs(parseFloat(item['金額']) || 0);
-    const direction = parseTradeDirection(rawDir, rawShares, strat);
-
-    if (!bySymbol.has(symbol)) bySymbol.set(symbol, []);
-    bySymbol.get(symbol).push({
-      ...item,
-      id: index,
-      dateStr: rawDate,
-      rawDir,
-      strat,
-      direction,
-      rawShares,
-      absShares: Math.abs(rawShares),
-      priceRaw,
-      amountRaw
-    });
-  });
-
-  const dirOrder = { BUY: 0, REDUCE: 1, SELL_ALL: 2 };
-  const ledgerMap = {};
-  const activeHoldings = [];
-  const clearedHoldings = [];
-  let totalRealizedPnlTwd = 0;
-
-  bySymbol.forEach((txList, symbol) => {
-    const sorted = [...txList].sort((a, b) => {
-      if (a.dateStr !== b.dateStr) return a.dateStr.localeCompare(b.dateStr);
-      if (dirOrder[a.direction] !== dirOrder[b.direction]) return dirOrder[a.direction] - dirOrder[b.direction];
-      return a.id - b.id;
-    });
-
-    const sample = sorted[sorted.length - 1];
-    const category = sample['類別'] || '股票';
-    const name = sample['名稱'] || symbol;
-    const isTD = category === '定存' && symbol.includes('-TD');
-    const isUS = isUsAsset(symbol) || isTD;
-
-    let fxRate = 1;
-    let currentPriceRaw = sample.priceRaw;
-    if (isTD) {
-      const currency = symbol.replace('-TD', '');
-      if (currency === 'TWD') fxRate = 1;
-      else {
-        const ticker = currency === 'USD' ? 'TWD=X' : `${currency}TWD=X`;
-        fxRate = pricesMap[ticker] || 1;
-      }
-      currentPriceRaw = 1;
-    } else if (isUS) {
-      fxRate = currentUsdRate;
-      currentPriceRaw = pricesMap?.[symbol] || sample.priceRaw;
-    } else {
-      fxRate = 1;
-      currentPriceRaw = category === '定存' ? sample.priceRaw : (pricesMap?.[symbol] || sample.priceRaw);
-    }
-
-    const state = {
-      symbol,
-      name,
-      category,
-      isUS,
-      isTD,
-      shares: 0,
-      costBasisRaw: 0,
-      costBasisTwd: 0,
-      avgCostRaw: 0,
-      avgCostTwd: 0,
-      realizedPnlRaw: 0,
-      realizedPnlTwd: 0,
-      hasPosition: false,
-      waveCount: 0,
-      waveStartDate: '',
-      lastBuyDate: '',
-      lastSellDate: '',
-      lastClearedDate: '',
-      latestTxDate: sample['日期'] || '',
-      tier1Executed: false,
-      tier1ExecutedDate: '',
-      tier2Executed: false,
-      tier2ExecutedDate: '',
-      hasBoughtThisMonth: false,
-      maxPriceThisMonth: 0,
-      addOnCountThisMonth: 0,
-      transactions: sorted
-    };
-
-    sorted.forEach(r => {
-      if (r.direction === 'BUY') {
-        if (r.absShares <= 0) return;
-        if (state.shares <= SHARE_EPSILON) {
-          state.waveCount += 1;
-          state.waveStartDate = r.dateStr;
-          state.lastBuyDate = '';
-          state.tier1Executed = false;
-          state.tier1ExecutedDate = '';
-          state.tier2Executed = false;
-          state.tier2ExecutedDate = '';
-        }
-        state.shares += r.absShares;
-        state.costBasisRaw += (r.priceRaw * r.absShares);
-        state.costBasisTwd += (r.amountRaw > 0 ? r.amountRaw : (r.priceRaw * r.absShares * fxRate));
-        state.avgCostRaw = state.shares > SHARE_EPSILON ? (state.costBasisRaw / state.shares) : 0;
-        state.avgCostTwd = state.shares > SHARE_EPSILON ? (state.costBasisTwd / state.shares) : 0;
-        if (r.dateStr && (!state.lastBuyDate || r.dateStr > state.lastBuyDate)) {
-          state.lastBuyDate = r.dateStr;
-        }
-        if (r.dateStr && r.dateStr.startsWith(currentMonthPrefix)) {
-          if (r.strat === '基礎買入' || r.strat.includes('基礎')) state.hasBoughtThisMonth = true;
-          if (r.priceRaw > state.maxPriceThisMonth) state.maxPriceThisMonth = r.priceRaw;
-          if (r.strat && !r.strat.includes('基礎') && r.strat !== '定存') state.addOnCountThisMonth += 1;
-        }
-      } else {
-        if (state.shares <= SHARE_EPSILON) return;
-        let sellQty = r.absShares;
-        if (r.direction === 'SELL_ALL' && (sellQty <= 0 || sellQty >= state.shares)) {
-          sellQty = state.shares;
-        } else {
-          sellQty = Math.min(sellQty, state.shares);
-        }
-        if (sellQty <= 0) return;
-
-        const sellRatio = sellQty / state.shares;
-        const soldCostRaw = state.costBasisRaw * sellRatio;
-        const soldCostTwd = state.costBasisTwd * sellRatio;
-        const proceedsRaw = r.priceRaw * sellQty;
-        const proceedsTwd = r.amountRaw > 0 ? r.amountRaw : (proceedsRaw * fxRate);
-
-        state.realizedPnlRaw += (proceedsRaw - soldCostRaw);
-        state.realizedPnlTwd += (proceedsTwd - soldCostTwd);
-        state.shares = Math.max(0, state.shares - sellQty);
-        state.costBasisRaw = Math.max(0, state.costBasisRaw - soldCostRaw);
-        state.costBasisTwd = Math.max(0, state.costBasisTwd - soldCostTwd);
-        if (r.dateStr) state.lastSellDate = r.dateStr;
-
-        const tierFlags = detectTrailingTierFromText(r.rawDir, r.strat);
-        if (tierFlags.isTier1) {
-          state.tier1Executed = true;
-          state.tier1ExecutedDate = r.dateStr || state.tier1ExecutedDate;
-        }
-        if (tierFlags.isTier2) {
-          state.tier2Executed = true;
-          state.tier2ExecutedDate = r.dateStr || state.tier2ExecutedDate;
-        }
-
-        if (state.shares <= SHARE_EPSILON || r.direction === 'SELL_ALL') {
-          state.shares = 0;
-          state.costBasisRaw = 0;
-          state.costBasisTwd = 0;
-          state.avgCostRaw = 0;
-          state.avgCostTwd = 0;
-          state.lastClearedDate = r.dateStr;
-          state.waveStartDate = '';
-          state.lastBuyDate = '';
-          state.tier1Executed = false;
-          state.tier1ExecutedDate = '';
-          state.tier2Executed = false;
-          state.tier2ExecutedDate = '';
-        } else {
-          state.avgCostRaw = state.costBasisRaw / state.shares;
-          state.avgCostTwd = state.costBasisTwd / state.shares;
-        }
-      }
-    });
-
-    state.hasPosition = state.shares > SHARE_EPSILON;
-    totalRealizedPnlTwd += state.realizedPnlTwd;
-
-    const currentPriceTwd = currentPriceRaw * fxRate;
-    const marketValueTwd = state.hasPosition ? (state.shares * currentPriceTwd) : 0;
-    const assetType = detectAssetType(symbol, name, category);
-    let taxRate = 0;
-    let feeRate = 0;
-    if (!isUS && category !== '定存' && state.hasPosition) {
-      feeRate = 0.001425 * feeDiscount;
-      if (assetType === 'ETF') taxRate = 0.001;
-      else if (assetType === 'BOND') taxRate = 0;
-      else taxRate = 0.003;
-    }
-    const estimateFee = state.hasPosition ? Math.round(marketValueTwd * feeRate) : 0;
-    const estimateTax = state.hasPosition ? Math.round(marketValueTwd * taxRate) : 0;
-    const grossProfit = state.hasPosition ? (marketValueTwd - state.costBasisTwd) : 0;
-    const netProfit = state.hasPosition ? (grossProfit - estimateFee - estimateTax) : 0;
-    const roi = (state.hasPosition && state.costBasisTwd > 0) ? (netProfit / state.costBasisTwd) : 0;
-
-    const holdingEntry = {
-      ...sample,
-      標的: symbol,
-      名稱: name,
-      類別: category,
-      日期: state.latestTxDate,
-      isUS,
-      isTD,
-      hasPosition: state.hasPosition,
-      shares: state.shares,
-      costBasis: state.costBasisTwd,
-      costBasisRaw: state.costBasisRaw,
-      buyPrice: isUS ? state.avgCostRaw : state.avgCostTwd,
-      buyPriceRaw: state.avgCostRaw,
-      currentPrice: isUS ? currentPriceRaw : currentPriceTwd,
-      currentPriceRaw,
-      marketValue: marketValueTwd,
-      grossProfit,
-      estimateFee,
-      estimateTax,
-      profitLoss: netProfit,
-      roi,
-      realizedPnlRaw: state.realizedPnlRaw,
-      realizedPnlTwd: state.realizedPnlTwd,
-      waveCount: state.waveCount,
-      waveStartDate: state.waveStartDate,
-      lastBuyDate: state.lastBuyDate,
-      lastSellDate: state.lastSellDate,
-      lastClearedDate: state.lastClearedDate,
-      tier1Executed: state.tier1Executed,
-      tier1ExecutedDate: state.tier1ExecutedDate,
-      tier2Executed: state.tier2Executed,
-      tier2ExecutedDate: state.tier2ExecutedDate,
-      hasBoughtThisMonth: state.hasBoughtThisMonth,
-      maxPriceThisMonth: state.maxPriceThisMonth,
-      addOnCountThisMonth: state.addOnCountThisMonth,
-      isRealData: !!(pricesMap?.[symbol] || (isTD && pricesMap?.[symbol.replace('-TD', '') === 'USD' ? 'TWD=X' : `${symbol.replace('-TD', '')}TWD=X`])),
-      priceDate: extraMap[symbol]?.dateStr,
-      priceSource: extraMap[symbol]?.priceSource
-    };
-
-    ledgerMap[symbol] = state;
-    if (state.hasPosition) activeHoldings.push(holdingEntry);
-    else clearedHoldings.push(holdingEntry);
-  });
-
-  return { ledgerMap, activeHoldings, clearedHoldings, totalRealizedPnlTwd };
-};
-
-const detectTrailingTierFromText = (rawDirection, rawStrategy) => {
-  const text = `${String(rawDirection || '')} ${String(rawStrategy || '')}`.toUpperCase();
-  return {
-    isTier1: text.includes('鎖利1') || text.includes('鎖利第一層') || text.includes('第一層鎖利') || text.includes('減碼25') || text.includes('TIER1') || text.includes('T1鎖利'),
-    isTier2: text.includes('鎖利2') || text.includes('鎖利第二層') || text.includes('第二層鎖利') || text.includes('減碼50') || text.includes('TIER2') || text.includes('T2鎖利')
-  };
-};
-
 // V58：移動加權平均帳本閉環引擎（與 GAS buildLedgerMapForGas 100% 同步）
 const computePortfolioLedger = (rows = [], pricesMap = {}, extraMap = {}, feeDiscount = 1) => {
   const currentUsdRate = pricesMap['TWD=X'] || 30;
@@ -781,6 +527,7 @@ const computePortfolioLedger = (rows = [], pricesMap = {}, extraMap = {}, feeDis
 
   return { ledgerMap, activeHoldings, clearedHoldings, totalRealizedPnlTwd };
 };
+
 
 // 動態波動度濾網 (Volatility-Adjusted Sizing)：VIX > 25 時自動將金字塔加碼間距擴大 1.5 倍
 const getVolatilityFilter = (m) => {
@@ -2184,7 +1931,7 @@ const App = () => {
       if (closestIdx !== -1) { merged[closestIdx] = { ...merged[closestIdx], buyPricePoint: buy['價格'], buyAction: buy }; }
     });
     return merged;
-  }, [historicalData, selectedHistorySymbol, timeframe, portfolioData, realTimePrices, etfExtraData, twseHolidays]);
+  }, [historicalData, selectedHistorySymbol, timeframe, ledgerResult, realTimePrices, etfExtraData, twseHolidays]);
 
   const handleWheel = (e) => {
     if (!currentChartData.length || isUiLocked) return;
@@ -3127,33 +2874,6 @@ ${macroContextStr}
       setAiSignals(prev => { const next = { ...prev }; delete next[cacheKey]; return next; });
       const assetInfo = tradableSymbols.find(t => t['標的'] === symbol);
       const stockName = assetInfo?.['名稱'] || symbol; const category = assetInfo?.['類別'] || '股票'; const assetType = detectAssetType(symbol, stockName, category);
-      const currentMonthPrefix = today.substring(0, 7); 
-      let hasBoughtThisMonth = false;
-      let addOnCountThisMonth = 0;
-      let maxPriceThisMonth = 0;
-      let earliestBuyDate = null;
-      let latestBuyDate = null;
-      portfolioData.forEach(item => {
-        if (item['標的'] === symbol) {
-          const rawDate = String(item['日期'] || '').trim();
-          const normalizedDate = normalizeDateStr(rawDate);
-          const parts = rawDate.split(/[\/\-]/);
-          let datePrefix = "";
-          if (parts.length >= 2) datePrefix = `${parts[0]}-${parts[1].padStart(2, '0')}`;
-          const strat = String(item['策略'] || '');
-          const price = parseFloat(item['價格']) || 0;
-          const shares = parseFloat(item['股數']) || 0;
-          if (price > 0 && shares > 0 && normalizedDate) {
-            if (!earliestBuyDate || normalizedDate < earliestBuyDate) earliestBuyDate = normalizedDate;
-            if (!latestBuyDate || normalizedDate > latestBuyDate) latestBuyDate = normalizedDate;
-          }
-          if (datePrefix === currentMonthPrefix) {
-            if (strat === '基礎買入' || strat.includes('基礎')) hasBoughtThisMonth = true;
-            if (price > maxPriceThisMonth) maxPriceThisMonth = price;
-            if (strat && !strat.includes('基礎') && strat !== '定存') addOnCountThisMonth++;
-          }
-        }
-      });
       const isLongBond = isLongTermBond(stockName); const benchmarkYield = isLongBond ? (usBondYields['20Y'] || usBondYields['30Y']) : usBondYields['10Y'];
       const etfData = etfExtraData[symbol];
       const settings = investmentSettings[symbol] || { type: 'CORE', isDCA: false, addon: 'PYRAMID', addon2: 'NONE', autoAnalyze: true };
@@ -3165,7 +2885,6 @@ ${macroContextStr}
       let prevClose = prevDay ? prevDay.close : latest.close;
       const truePrevClose = metaPrevCloseOverride ?? etfData?.prevClose;
       if (truePrevClose !== undefined && truePrevClose !== null && !isNaN(truePrevClose)) prevClose = truePrevClose;
-      const avgCost = assetInfo ? (assetInfo.isUS ? assetInfo.buyPriceRaw : assetInfo.buyPrice) : 0;
       const bias20Pct = (latest.MA20 && latest.MA20 > 0) ? ((currentPrice - latest.MA20) / latest.MA20) * 100 : null;
       const us10YVal = macroData?.us10Y?.value ?? (usBondYields['10Y'] ? Number(usBondYields['10Y']) : null);
 	  
@@ -3173,7 +2892,8 @@ ${macroContextStr}
       const hasBoughtThisMonth = Boolean(ledgerState?.hasBoughtThisMonth);
       const addOnCountThisMonth = ledgerState?.addOnCountThisMonth || 0;
       const maxPriceThisMonth = ledgerState?.maxPriceThisMonth || 0;
-
+	  const avgCost = ledgerState?.hasPosition ? (assetInfo?.isUS ? ledgerState.avgCostRaw : ledgerState.avgCostTwd) : 0;
+	  
       const rc = evaluatePositionRiskControls({
         currentPrice,
         avgCost: ledgerState?.hasPosition ? (assetInfo?.isUS ? ledgerState.avgCostRaw : ledgerState.avgCostTwd) : 0,
@@ -3197,15 +2917,17 @@ ${macroContextStr}
         manualTrailingExec: trailingExecStates[symbol] || null
       });
       const {
-        isCore, isThemeSatellite, isHighRateEnv, hardStopThreshold, belowMA60,
-        isAddOnFrozen, unrealizedRoiPct, recentPeak60d, drawdown60dPct,
-        wavePeakPrice, peakRoiPct, waveDrawdownPct, atr20, atr20Pct,
-        atrEntryStopPrice, atrChannelStopPrice, isAtrStopTriggered,
-        tier1DrawdownThreshold, isTrailingTier1Armed, trailingTier1ReducePrice,
-        isTrailingStopReduce25, isTrailingStopArmed, trailingReducePrice,
-        trailingExitAllPrice, isTrailingStopReduce50, isTrailingStopExitAll,
-        isEmergencyExit, sizingInfo, rightSide
-      } = rc;
+		isCore, isThemeSatellite, hasPosition, waveStartDate, lastClearedDate,
+		isHighRateEnv, hardStopThreshold, belowMA60,
+		isAddOnFrozen, unrealizedRoiPct, recentPeak60d, drawdown60dPct,
+		wavePeakPrice, peakRoiPct, waveDrawdownPct, atr20, atr20Pct,
+		atrEntryStopPrice, atrChannelStopPrice, isAtrStopTriggered,
+		tier1DrawdownThreshold, isTrailingTier1Armed, trailingTier1ReducePrice,
+		tier1AlreadyDone, tier1ExecutedDate, isTrailingStopReduce25,
+		isTrailingStopArmed, trailingReducePrice, trailingExitAllPrice,
+		tier2AlreadyDone, tier2ExecutedDate, isTrailingStopReduce50, isTrailingStopExitAll,
+		isEmergencyExit, sizingInfo, rightSide
+		} = rc;
       const { volFilter, regime, effectiveMultiplier, adjustedTiers, sizingWeight, sizingReason } = sizingInfo;
       const isRightSideConfirmedBuy = rightSide.status === 'CONFIRMED_BUY';
       const isRightSideWaiting = rightSide.status === 'WAITING';
@@ -3234,19 +2956,21 @@ ${macroContextStr}
       const trailingRuleText = isThemeSatellite
         ? `【主題型衛星三層動態鎖利與 ATR 停損】：
 - ATR 動態波幅通道停損：20日 ATR 倍數 (${rc.atrStopMultiplier}×ATR20｜${isHighRateEnv ? '高利率縮窄' : '常態'})，未達鎖利層前跌破成本停損價(${atrEntryStopPrice != null ? formatPrice(atrEntryStopPrice) : '--'})強制 SELL_ALL。
-- 第一層鎖利 (+20% 啟動)：波段曾獲利 >= +20% 時，高 Beta 衛星回撤達 max(8%, 2×ATR%) = ${tier1DrawdownThreshold.toFixed(2)}% (${formatPrice(trailingTier1ReducePrice)}) 強制減碼 25% (REDUCE)。
-- 第二層鎖利 (+35% 啟動)：回撤達 12% (${formatPrice(trailingReducePrice)}) 強制減碼 50% (REDUCE)。
+- 第一層鎖利 (+20% 啟動)：波段曾獲利 >= +20% 時，高 Beta 衛星回撤達 max(8%, 2×ATR%) = ${tier1DrawdownThreshold.toFixed(2)}% (${formatPrice(trailingTier1ReducePrice)}) 強制減碼 25% (REDUCE)${tier1AlreadyDone ? '【本波段已執行，勿重複觸發】' : ''}。
+- 第二層鎖利 (+35% 啟動)：回撤達 12% (${formatPrice(trailingReducePrice)}) 強制減碼 50% (REDUCE)${tier2AlreadyDone ? '【本波段已執行，勿重複觸發】' : ''}。
 - 第三層鎖利 (+35% 啟動)：回撤達 18% (${formatPrice(trailingExitAllPrice)}) 強制全數出清 (SELL_ALL)。
 以上皆豁免當日下跌禁賣限制！`
-        : `【階梯式移動鎖利 (Trailing Stop)】：當波段未實現獲利曾達 +35% 以上，自波段最高價回撤達 12% (${formatPrice(trailingReducePrice)}) 強制啟動第一道 50% 減碼 (REDUCE)；回撤達 18% (${formatPrice(trailingExitAllPrice)}) 強制全數出清 (SELL_ALL)，不再苦候跌破季線且豁免當日下跌禁賣限制！`;
-      const exitRules = isCore
-        ? `${trailingRuleText}\n【核心資產出場紀律】：除觸發上述階梯式移動鎖利(-18%全數出清)外，原則上僅減碼再平衡、禁止任意出清。僅當「未實現報酬率>=+30% 且 (RSI>75 或 月線正乖離>+10% 或 總經紅燈過熱)」或「跌破季線MA60且總經衰退」且今日未跌(現價>=昨收)時，才可輸出 REDUCE 部分減碼。`
-        : `${trailingRuleText}\n【主題型衛星出場紀律】：嚴守 ATR 通道停損、分層鎖利與硬停損！${isHighRateEnv ? '（高利率環境 10Y > 4.5%，硬停損門檻已由 -15% 縮窄至 -12%）' : '（常態硬停損門檻 -15%）'}`;
+        : `【階梯式移動鎖利 (Trailing Stop)】：當波段未實現獲利曾達 +35% 以上，自波段最高價回撤達 12% (${formatPrice(trailingReducePrice)}) 強制啟動第一道 50% 減碼 (REDUCE)${tier2AlreadyDone ? '【本波段已執行，勿重複觸發】' : ''}；回撤達 18% (${formatPrice(trailingExitAllPrice)}) 強制全數出清 (SELL_ALL)，不再苦候跌破季線且豁免當日下跌禁賣限制！`;
+      const exitRules = !hasPosition
+        ? `【空手觀察規範】：目前無剩餘持股（已出清歸零${lastClearedDate ? `於 ${lastClearedDate}` : ''}），嚴禁輸出 REDUCE 或 SELL_ALL，僅評估是否達重新建倉買點。`
+        : isCore
+          ? `${trailingRuleText}\n【核心資產出場紀律】：除觸發上述階梯式移動鎖利(-18%全數出清)外，原則上僅減碼再平衡、禁止任意出清。僅當「未實現報酬率>=+30% 且 (RSI>75 或 月線正乖離>+10% 或 總經紅燈過熱)」或「跌破季線MA60且總經衰退」且今日未跌(現價>=昨收)時，才可輸出 REDUCE 部分減碼。`
+          : `${trailingRuleText}\n【主題型衛星出場紀律】：嚴守 ATR 通道停損、分層鎖利與硬停損！${isHighRateEnv ? '（高利率環境 10Y > 4.5%，硬停損門檻已由 -15% 縮窄至 -12%）' : '（常態硬停損門檻 -15%）'}`;
       let keyMetrics = "";
       if (assetType === 'ETF' || assetType === 'BOND_ETF') keyMetrics += `\n- 淨值: ${etfData?.nav ? etfData.nav : '無'}`;
       if (assetType === 'BOND' || assetType === 'BOND_ETF' || (assetType === 'ETF' && etfData?.yield)) keyMetrics += `\n- 殖利率: ${etfData?.yield ? (etfData.yield < 1 ? etfData.yield*100 : etfData.yield).toFixed(2)+'%' : '無'}`;
       if (assetType === 'BOND' || assetType === 'BOND_ETF' || isUsAsset(symbol)) keyMetrics += `\n- 基準殖利率: ${benchmarkYield || '無'}`;
-      const allowSellAll = !isCore || isTrailingStopArmed;
+      const allowSellAll = hasPosition && (!isCore || isTrailingStopArmed);
       const addBlockedByMacro = isAddOnFrozen || regime.isYieldRocPaused;
       let dcaStrategy = "";
       let signalRules = "";
@@ -4010,9 +3734,25 @@ ${signalRules}
               <div className="bg-slate-800 p-6 rounded-xl border border-slate-700 shadow-lg">
                 <h3 className="text-lg font-semibold text-white mb-4 flex items-center"><BarChart2 className="w-5 h-5 mr-2 text-purple-400" /> 持股標的分佈</h3>
                 <div className="h-80 w-full min-h-[320px]" style={{ height: 400 }}>
-                  {tradableSymbols.length > 0 ? (
-                    <ResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}><BarChart data={tradableSymbols.map(item => ({ name: item['名稱'], value: item.marketValue })).sort((a, b) => b.value - a.value)} layout="vertical"><CartesianGrid strokeDasharray="3 3" stroke="#334155" horizontal={false} /><XAxis type="number" stroke="#94a3b8" tickFormatter={(val) => `${val / 1000}k`} /><YAxis dataKey="name" type="category" stroke="#94a3b8" width={80} /><RechartsTooltip contentStyle={{ backgroundColor: '#1e293b', borderColor: '#334155', color: '#f1f5f9' }} formatter={(value) => formatCurrency(value)} /><Bar dataKey="value" fill="#8B5CF6" radius={[0, 4, 4, 0]}>{tradableSymbols.map((entry, index) => <Cell key={`cell-${index}`} fill={COLORS[index % COLORS.length]} />)}</Bar></BarChart></ResponsiveContainer>
-                  ) : <div className="flex h-full items-center justify-center text-slate-500">暫無數據</div>}
+                  {(() => {
+                    const activeBarData = sortedHoldings
+                      .filter(h => h['類別'] !== '定存')
+                      .map(item => ({ name: item['名稱'], value: item.marketValue }))
+                      .sort((a, b) => b.value - a.value);
+                    return activeBarData.length > 0 ? (
+                      <ResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
+                        <BarChart data={activeBarData} layout="vertical">
+                          <CartesianGrid strokeDasharray="3 3" stroke="#334155" horizontal={false} />
+                          <XAxis type="number" stroke="#94a3b8" tickFormatter={(val) => `${val / 1000}k`} />
+                          <YAxis dataKey="name" type="category" stroke="#94a3b8" width={80} />
+                          <RechartsTooltip contentStyle={{ backgroundColor: '#1e293b', borderColor: '#334155', color: '#f1f5f9' }} formatter={(value) => formatCurrency(value)} />
+                          <Bar dataKey="value" fill="#8B5CF6" radius={[0, 4, 4, 0]}>
+                            {activeBarData.map((entry, index) => <Cell key={`cell-${index}`} fill={COLORS[index % COLORS.length]} />)}
+                          </Bar>
+                        </BarChart>
+                      </ResponsiveContainer>
+                    ) : <div className="flex h-full items-center justify-center text-slate-500">暫無數據</div>;
+                  })()}
                 </div>
               </div>
             </div>
@@ -4067,11 +3807,23 @@ ${signalRules}
                   return (
                     <button key={item['標的']} disabled={isUiLocked} onClick={() => { if(isUiLocked) return; setHoverIndex(null); setSelectedHistorySymbol(item['標的']); setTimeframe('1y_1d'); }} className={`w-full text-left px-4 py-3 rounded-lg transition-all border ${selectedHistorySymbol === item['標的'] ? 'bg-blue-600 border-blue-500 text-white shadow-md' : 'bg-slate-700/30 border-transparent text-slate-300 hover:bg-slate-700'} ${isUiLocked ? 'cursor-not-allowed' : ''}`}>
                       <div className="flex justify-between items-center gap-1">
-                        <span className="font-bold">{String(item['標的'])}</span>
+                        <span className="font-bold">
+                          {String(item['標的'])}
+                          {!item.hasPosition && <span className="text-[10px] text-cyan-300 ml-1">(空手)</span>}
+                        </span>
                         <span className={`text-[10px] px-1.5 py-0.5 rounded border ${selectedHistorySymbol === item['標的'] ? 'bg-white/15 border-white/30 text-white' : `${pMeta.bg} ${pMeta.border} ${pMeta.color}`}`}>{pMeta.shortLabel}</span>
                       </div>
                       <div className="text-sm mt-1 truncate">{String(item['名稱'])}</div>
-                      <div className="flex justify-between mt-1 text-xs opacity-70"><span>{formatCurrency(item.marketValue)}</span><span className={item.profitLoss >= 0 ? 'text-red-300' : 'text-green-300'}>{formatPercent(item.roi)}</span></div>
+                      <div className="flex justify-between mt-1 text-xs opacity-70">
+                        {item.hasPosition ? (
+                          <>
+                            <span>{formatCurrency(item.marketValue)}</span>
+                            <span className={item.profitLoss >= 0 ? 'text-red-300' : 'text-green-300'}>{formatPercent(item.roi)}</span>
+                          </>
+                        ) : (
+                          <span className="text-cyan-300">空手觀察中</span>
+                        )}
+                      </div>
                     </button>
                   );
                 })}
@@ -4222,7 +3974,9 @@ ${signalRules}
                             return displayChartData.map((d, i) => {
                               if (!d.buyAction) return null;
                               const x = spacing * 0.5 + i * spacing; const buyPrice = d.buyPricePoint || d.close; const y = mapPriceY(buyPrice);
-                              const config = STRATEGY_CONFIG[d.buyAction['策略'] || 'default'] || STRATEGY_CONFIG['default'];
+                              const stratKey = d.buyAction['策略'];
+							  const fallbackKey = d.buyAction.direction === 'SELL_ALL' ? '出清' : d.buyAction.direction === 'REDUCE' ? '減碼' : 'default';
+							  const config = STRATEGY_CONFIG[stratKey] || STRATEGY_CONFIG[fallbackKey] || STRATEGY_CONFIG['default'];
                               return (<g key={`buy-${i}`}>{renderShape(config.shape, x, y, config.color, 5)}</g>);
                             });
                           })()}
