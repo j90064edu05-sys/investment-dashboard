@@ -1945,7 +1945,6 @@ const App = () => {
       let gasResult = null;
       let sheetResult = null;
       let dataSource = '前端直抓';
-​
       // 【第 1 層】優先從 GAS 雲端代理抓取（免 CORS，含 12 秒超時防手機卡死）
       const targetGasUrl = (customGasUrl || gasWebAppUrl || localStorage.getItem('gas_webapp_url') || '').trim();
       if (targetGasUrl) {
@@ -1977,7 +1976,6 @@ const App = () => {
           console.warn('[Macro] GAS GET_MACRO 逾時或失敗，切換至試算表備援:', e.message);
         }
       }
-​
       // 【第 2 層】Google 試算表「AI_總經數據」分頁備援（手機免設 GAS 也能秒讀）
       if (!hasCompleteFredData(gasResult)) {
         try {
@@ -2017,7 +2015,6 @@ const App = () => {
           console.warn('[Macro] 讀取 AI_總經數據 分頁失敗:', e.message);
         }
       }
-​
       const preMerged = {
         fedRate: gasResult?.fedRate || sheetResult?.fedRate || null,
         usCpiYoY: gasResult?.usCpiYoY || sheetResult?.usCpiYoY || null,
@@ -2028,11 +2025,9 @@ const App = () => {
         dxy: gasResult?.dxy || sheetResult?.dxy || null,
         twii: gasResult?.twii || sheetResult?.twii || null
       };
-​
       // 【第 3 層】僅針對仍缺失的指標執行前端併發補抓（記憶最優 Proxy ＋ NY Fed EFFR 備援）
       const startYear = new Date().getFullYear() - 2;
       let preferredProxyName = null;
-​
       const fetchNyFedEffr = async () => {
         const effrUrl = 'https://markets.newyorkfed.org/api/rates/unsecured/effr/last/1.json';
         const parseEffr = (json) => {
@@ -2056,7 +2051,6 @@ const App = () => {
           return parseEffr(proxied);
         } catch (e) { return null; }
       };
-​
       const fetchFred = async (seriesId, mode = 'latest') => {
         const cleanFredUrl = `https://fred.stlouisfed.org/graph/fredgraph.csv?id=${encodeURIComponent(seriesId)}&cosd=${startYear}-01-01`;
         const encoded = encodeURIComponent(cleanFredUrl);
@@ -2068,7 +2062,6 @@ const App = () => {
           { name: 'corsproxy.io', url: `https://corsproxy.io/?url=${encoded}`, type: 'raw' },
           { name: 'cors.lol', url: `https://api.cors.lol/?url=${encoded}`, type: 'raw' }
         ];
-​
         try {
           const customProxy = localStorage.getItem('custom_proxy_url');
           if (customProxy && customProxy.trim() !== '') {
@@ -2077,7 +2070,6 @@ const App = () => {
             proxyList.unshift({ name: '自訂 Proxy', url: finalUrl, type: 'raw' });
           }
         } catch (e) {}
-​
         if (preferredProxyName) {
           const idx = proxyList.findIndex(p => p.name === preferredProxyName);
           if (idx > 0) {
@@ -2085,7 +2077,6 @@ const App = () => {
             proxyList.unshift(best);
           }
         }
-​
         const parseFredCsv = (rawText) => {
           if (!rawText || typeof rawText !== 'string') return null;
           const trimmed = rawText.trim();
@@ -2136,7 +2127,6 @@ const App = () => {
           }
           return { value: parseFloat(latest.value.toFixed(2)), date: latest.date };
         };
-​
         for (const proxy of proxyList) {
           try {
             const controller = new AbortController();
@@ -2160,7 +2150,6 @@ const App = () => {
         }
         return null;
       };
-​
       const fetchYahooMacro = async (sym, mode = 'basic') => {
         try {
           const range = (mode === 'tnx' || mode === 'vix') ? '1mo' : '5d';
@@ -2171,7 +2160,6 @@ const App = () => {
           const price = parseFloat(meta.regularMarketPrice);
           const prev = meta.chartPreviousClose ?? meta.previousClose ?? price;
           const changePct = prev > 0 ? ((price - prev) / prev) * 100 : 0;
-​
           const timestamps = result?.timestamp || [];
           const quote = result?.indicators?.quote?.[0] || {};
           const byDate = {};
@@ -2202,7 +2190,6 @@ const App = () => {
           return { value: parseFloat(price.toFixed(2)), changePct: parseFloat(changePct.toFixed(2)) };
         } catch (e) { return null; }
       };
-​
       const [fedRate, usCpiYoY, usUnrate, spread10Y2Y, us10Y, vix, dxy, twii] = await Promise.all([
         preMerged.fedRate ? Promise.resolve(preMerged.fedRate) : fetchNyFedEffr().then(r => r || fetchFred('FEDFUNDS', 'latest')),
         preMerged.usCpiYoY ? Promise.resolve(preMerged.usCpiYoY) : fetchFred('CPIAUCSL', 'yoy'),
@@ -2213,11 +2200,9 @@ const App = () => {
         preMerged.dxy ? Promise.resolve(preMerged.dxy) : fetchYahooMacro('DX-Y.NYB', 'basic'),
         preMerged.twii ? Promise.resolve(preMerged.twii) : fetchYahooMacro('^TWII', 'basic')
       ]);
-​
       const updatedAt = new Intl.DateTimeFormat('sv-SE', {
         timeZone: 'Asia/Taipei', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit'
       }).format(new Date());
-​
       const result = {
         updatedAt,
         _source: dataSource,
@@ -2230,7 +2215,6 @@ const App = () => {
         dxy: dxy || lastValid.dxy || null,
         twii: twii || lastValid.twii || null
       };
-​
       setMacroData(result);
       const nextValid = { ...lastValid };
       ['fedRate', 'usCpiYoY', 'usUnrate', 'spread10Y2Y', 'us10Y', 'vix', 'dxy', 'twii'].forEach(k => {
@@ -2239,7 +2223,6 @@ const App = () => {
       nextValid.updatedAt = updatedAt;
       nextValid._source = dataSource;
       localStorage.setItem('alpha_macro_last_valid', JSON.stringify(nextValid));
-​
       if (hasCompleteFredData(result)) {
         localStorage.setItem('alpha_macro_data_cache', JSON.stringify({ cacheDate: today, data: result }));
       }
@@ -2250,14 +2233,11 @@ const App = () => {
       setMacroLoading(false);
     }
   }, [gasWebAppUrl, sheetUrl, reportSheetUrl, persistYieldRocState]);
-  
     const today = getTodayDate();
     const hasFredData = (d) => !!(d && (d.fedRate || d.usCpiYoY || d.usUnrate || d.spread10Y2Y));
     const hasExtendedMetrics = (d) => !!(d && d.us10Y?.roc5dBps !== undefined && d.spread10Y2Y?.delta5dBps !== undefined);
-
     let lastValid = {};
     try { lastValid = JSON.parse(localStorage.getItem('alpha_macro_last_valid') || '{}') || {}; } catch (e) { lastValid = {}; }
-
     if (!forceRefresh) {
       try {
         const cached = JSON.parse(localStorage.getItem('alpha_macro_data_cache') || 'null');
@@ -2267,7 +2247,6 @@ const App = () => {
         }
       } catch (e) {}
     }
-
     setMacroLoading(true);
     try {
       let gasResult = null;
@@ -2294,9 +2273,7 @@ const App = () => {
           }
         } catch (e) {}
       }
-
       const startYear = new Date().getFullYear() - 2;
-
       const fetchFred = async (seriesId, mode = 'latest') => {
         const cleanFredUrl = `https://fred.stlouisfed.org/graph/fredgraph.csv?id=${encodeURIComponent(seriesId)}&cosd=${startYear}-01-01`;
         const encoded = encodeURIComponent(cleanFredUrl);
@@ -2308,7 +2285,6 @@ const App = () => {
           { name: 'cors.lol', url: `https://api.cors.lol/?url=${encoded}`, type: 'raw' },
           { name: 'allorigins-get', url: `https://api.allorigins.win/get?url=${encoded}&disableCache=true&_cb=${cb}`, type: 'wrapper' }
         ];
-
         try {
           const customProxy = localStorage.getItem('custom_proxy_url');
           if (customProxy && customProxy.trim() !== '') {
@@ -2317,7 +2293,6 @@ const App = () => {
             proxyList.unshift({ name: '自訂 Proxy', url: finalUrl, type: 'raw' });
           }
         } catch (e) {}
-
         const parseFredCsv = (rawText) => {
           if (!rawText || typeof rawText !== 'string') return null;
           const trimmed = rawText.trim();
@@ -2368,7 +2343,6 @@ const App = () => {
           }
           return { value: parseFloat(latest.value.toFixed(2)), date: latest.date };
         };
-
         for (const proxy of proxyList) {
           try {
             const controller = new AbortController();
@@ -2389,7 +2363,6 @@ const App = () => {
         }
         return null;
       };
-
       const fetchYahooMacro = async (sym, mode = 'basic') => {
         try {
           const range = (mode === 'tnx' || mode === 'vix') ? '1mo' : '5d';
@@ -2431,7 +2404,6 @@ const App = () => {
           return { value: parseFloat(price.toFixed(2)), changePct: parseFloat(changePct.toFixed(2)) };
         } catch (e) { return null; }
       };
-
       const fetchFredAllSequential = async () => {
         const fedRate = gasResult?.fedRate || await fetchFred('FEDFUNDS', 'latest');
         if (!gasResult?.usCpiYoY) await delay(200);
@@ -2442,7 +2414,6 @@ const App = () => {
         const spread10Y2Y = (gasResult?.spread10Y2Y && gasResult.spread10Y2Y.delta5dBps !== undefined) ? gasResult.spread10Y2Y : await fetchFred('T10Y2Y', 'spread');
         return { fedRate, usCpiYoY, usUnrate, spread10Y2Y };
       };
-
       const [fredRes, yahooRes] = await Promise.all([
         fetchFredAllSequential(),
         Promise.all([
@@ -2452,12 +2423,10 @@ const App = () => {
           gasResult?.twii ? Promise.resolve(gasResult.twii) : fetchYahooMacro('^TWII', 'basic')
         ])
       ]);
-
       const [us10Y, vix, dxy, twii] = yahooRes;
       const updatedAt = new Intl.DateTimeFormat('sv-SE', {
         timeZone: 'Asia/Taipei', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit'
       }).format(new Date());
-
       const result = {
         updatedAt,
         fedRate: fredRes.fedRate || lastValid.fedRate || null,
@@ -2469,7 +2438,6 @@ const App = () => {
         dxy: dxy || lastValid.dxy || null,
         twii: twii || lastValid.twii || null
       };
-
       setMacroData(result);
       const nextValid = { ...lastValid };
       ['fedRate', 'usCpiYoY', 'usUnrate', 'spread10Y2Y', 'us10Y', 'vix', 'dxy', 'twii'].forEach(k => {
@@ -2488,7 +2456,6 @@ const App = () => {
       setMacroLoading(false);
     }
   }, [gasWebAppUrl, persistYieldRocState]);
-
   const processData = (data, pricesMap, extraMap = {}) => {
     const currentUsdRate = pricesMap['TWD=X'] || 30; 
     const enrichedData = data.map((item, index) => {
@@ -2531,24 +2498,20 @@ const App = () => {
     });
     setPortfolioData(enrichedData); setRawData(data);
   };
-
   const fetchRealTimePrices = async (data, forceUpdate = false) => {
     if (globalAbortRef.current) globalAbortRef.current.abort();
     globalAbortRef.current = new AbortController();
     const signal = globalAbortRef.current.signal;
     setPriceLoading(true); setUpdateError(null); setLoadingMessage('更新即時股價中...');
-
     const uniqueSymbols = [...new Set(data.map(item => item['標的']))];
     const symbolsToFetchList = uniqueSymbols.filter(s => s !== '定存' && !s.includes('-TD'));
     if (!symbolsToFetchList.includes('TWD=X')) symbolsToFetchList.push('TWD=X');
     if (!symbolsToFetchList.includes('^TNX')) symbolsToFetchList.push('^TNX');
     if (!symbolsToFetchList.includes('^TYX')) symbolsToFetchList.push('^TYX'); 
-
     const tePromise = fetchTradingEconomicsYields(signal);
     const symbolToName = {}; data.forEach(item => { symbolToName[item['標的']] = item['名稱']; });
     const newPrices = { ...realTimePrices }; const newEtfData = { ...etfExtraData }; 
     const misPriceMap = {}; const misPrevPriceMap = {}; const misTimeMap = {}; const misEtfNavMap = {}; const misEtfPriceMap = {};
-
     try {
       if (signal.aborted) throw new Error('AbortError');
       const [twseEodRes, tpexEodRes] = await Promise.all([
@@ -2576,7 +2539,6 @@ const App = () => {
           });
         }
       }
-
       const twSymbols = symbolsToFetchList.filter(s => s.includes('.TW') || s.includes('.TWO'));
       const missingTwSymbols = twSymbols.filter(s => !misEtfPriceMap[getPureCode(s)] && !misPriceMap[getPureCode(s)]);
       if (missingTwSymbols.length > 0) {
@@ -2594,11 +2556,9 @@ const App = () => {
           }
         }
       }
-
       if (signal.aborted) throw new Error('AbortError');
       const logicalMisDate = getLogicalTradingDate(twseHolidays, false).substring(5).replace('-', '/');
       const logicalEodDate = getLogicalTradingDate(twseHolidays, true).substring(5).replace('-', '/');
-
       symbolsToFetchList.forEach(symbol => {
         const pureCode = getPureCode(symbol); const extra = newEtfData[symbol] || {}; const isEtf = symbolToName[symbol]?.includes('ETF') || symbol.startsWith('00');
         if (isEtf && misEtfPriceMap[pureCode]) {
@@ -2618,7 +2578,6 @@ const App = () => {
         if (isEtf && misEtfNavMap[pureCode]) { extra.nav = misEtfNavMap[pureCode]; extra.navSource = "MIS(f)淨值"; }
         newEtfData[symbol] = extra;
       });
-
       const symbolsForYahoo = symbolsToFetchList.filter(symbol => (!newPrices[symbol] || isUsAsset(symbol) || symbol === 'TWD=X' || symbol.startsWith('^')));
       if (symbolsForYahoo.length > 0) {
         for (const symbol of symbolsForYahoo) {
@@ -2636,7 +2595,6 @@ const App = () => {
           if (!signal.aborted) await delay(1000); 
         }
       }
-
       const teYields = await tePromise;
       setUsBondYields({ '10Y': teYields['10Y'] || newPrices['^TNX'] || null, '20Y': teYields['20Y'] || newPrices['^TYX'] || null, '30Y': teYields['30Y'] || newPrices['^TYX'] || null });
 
@@ -2648,7 +2606,6 @@ const App = () => {
         }
         newEtfData[symbol] = extra;
       });
-
       savePriceCache(newPrices, newEtfData);
       setRealTimePrices(newPrices); setEtfExtraData(newEtfData); setHistoricalData({});
       setPriceLoading(false); setLastUpdated(new Date()); setLoadingMessage('更新即時股價中...'); 
@@ -2658,7 +2615,6 @@ const App = () => {
       setPriceLoading(false);
     }
   };
-
   const callGeminiWithFallback = async (prompt, customTemperature = 0.2, parentSignal = null) => {
     if (!geminiApiKey) {
       setToast("請先至「設定」頁面輸入 Google Gemini API Key");
@@ -2667,17 +2623,14 @@ const App = () => {
     }
     const models = [...new Set([selectedModel, ...AVAILABLE_MODELS.map(m => m.id)])];
     const backoffDelays = [1000, 2000, 4000, 8000, 16000];
-
     for (const model of models) {
       if (parentSignal?.aborted) throw new Error('AbortError: 手動中止');
       for (let retry = 0; retry <= 5; retry++) {
         if (parentSignal?.aborted) throw new Error('AbortError: 手動中止');
         if (retry > 0) await new Promise(res => setTimeout(res, backoffDelays[retry - 1]));
-
         const controller = new AbortController(); const timeoutId = setTimeout(() => controller.abort(), 45000); 
         const abortHandler = () => controller.abort();
         if (parentSignal) parentSignal.addEventListener('abort', abortHandler);
-
         try {
           const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${geminiApiKey}`, {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -2708,7 +2661,6 @@ const App = () => {
     }
     throw new Error(`AI 連線失敗 (已達嘗試上限)，請稍後再試或檢查額度狀態`);
   };
-
   const generatePortfolioHealthCheck = async () => {
     if (!geminiApiKey) {
       setToast("請先於「設定」頁面輸入 Google Gemini API Key");
@@ -2724,7 +2676,6 @@ const App = () => {
     }).join(', ');
     const allocationStr = allocationData.map(d => `${d.name} ${formatPercent(d.percentage)}`).join(', ');
     const macroContextStr = formatMacroPromptText(macroData);
-
     const prompt = `角色：首席風險經理與投資長。
 評估投資組合：總資產${formatCurrency(summary.totalValue)}, 總損益${formatCurrency(summary.totalPL)}, 類別配置：${allocationStr}。
 ${macroContextStr}
@@ -2739,29 +2690,24 @@ ${macroContextStr}
 - 利率上升
 - 經濟衰退
 提出可行的分散或避險方式，並說明各自取捨。
-
 嚴格格式輸出(無Markdown代碼)：
 [SCORE] 0-100分數
 [RISK] 低風險/中低風險/中風險/中高風險/高風險
 [COMMENT] 詳細總體分析報告與上述壓力測試結果（包含風險曝險診斷、四種極端情境模擬、分散或避險方式與取捨）
 [SUGGESTION] 列3點最具體的調整與避險建議，每點一行`;
-
     try {
       const { text } = await callGeminiWithFallback(prompt);
       const scoreMatch = text.match(/\[SCORE\]\s*(\d+)/i); const riskMatch = text.match(/\[RISK\]\s*(.+)/i); const commentMatch = text.match(/\[COMMENT\]\s*([\s\S]*?)\s*(?=\[SUGGESTION\]|$)/i); const suggestionMatch = text.match(/\[SUGGESTION\]\s*([\s\S]*)/i);
       setPortfolioHealth({ score: scoreMatch ? parseInt(scoreMatch[1]) : 0, risk: riskMatch ? String(riskMatch[1]).trim() : "未知", comment: commentMatch ? String(commentMatch[1]).trim() : "解析失敗", suggestions: suggestionMatch ? String(suggestionMatch[1]).trim().split('\n').filter(s => s.trim().length > 0) : [] });
     } catch (err) { setPortfolioHealth({ score: 0, risk: "Error", comment: String(err.message), suggestions: [] }); } finally { setIsHealthChecking(false); }
   };
-
   const generateFullAnalysis = async (symbol, data, forceUpdate = false, metaPrevCloseOverride = null, customAnalysisType = 'DEFAULT') => {
     if (!data || data.length === 0) { setIsAiSummarizing(false); return; }
     if (aiAbortControllerRef.current) aiAbortControllerRef.current.abort();
     aiAbortControllerRef.current = new AbortController();
     const signal = aiAbortControllerRef.current.signal;
     analysisInProgressRef.current[symbol] = true;
-
     const cacheKey = customAnalysisType === 'STRATEGY_BACKTEST' ? `${symbol}_BACKTEST` : symbol;
-
     try {
       const latest = data[data.length - 1]; const prevDay = data.length > 1 ? data[data.length - 2] : null; const dataDate = latest.date;
       const today = getTodayDate(); const cache = getAiCache();
@@ -2775,23 +2721,19 @@ ${macroContextStr}
         delete analysisInProgressRef.current[symbol];
         return;
       }
-
       if (activeHistorySymbolRef.current === symbol && aiAnalysisType === customAnalysisType) {
         setIsAiSummarizing(true); setAiSummary(null); setAiDetail(null); setUsedModel(null); setIsCachedResult(false); 
         setAiProgressMsg("準備進行多次獨立分析..."); 
       }
       setAiSignals(prev => { const next = { ...prev }; delete next[cacheKey]; return next; });
-
       const assetInfo = tradableSymbols.find(t => t['標的'] === symbol);
       const stockName = assetInfo?.['名稱'] || symbol; const category = assetInfo?.['類別'] || '股票'; const assetType = detectAssetType(symbol, stockName, category);
       const currentMonthPrefix = today.substring(0, 7); 
-
       let hasBoughtThisMonth = false;
       let addOnCountThisMonth = 0;
       let maxPriceThisMonth = 0;
       let earliestBuyDate = null;
       let latestBuyDate = null;
-
       portfolioData.forEach(item => {
         if (item['標的'] === symbol) {
           const rawDate = String(item['日期'] || '').trim();
@@ -2799,16 +2741,13 @@ ${macroContextStr}
           const parts = rawDate.split(/[\/\-]/);
           let datePrefix = "";
           if (parts.length >= 2) datePrefix = `${parts[0]}-${parts[1].padStart(2, '0')}`;
-
           const strat = String(item['策略'] || '');
           const price = parseFloat(item['價格']) || 0;
           const shares = parseFloat(item['股數']) || 0;
-
           if (price > 0 && shares > 0 && normalizedDate) {
             if (!earliestBuyDate || normalizedDate < earliestBuyDate) earliestBuyDate = normalizedDate;
             if (!latestBuyDate || normalizedDate > latestBuyDate) latestBuyDate = normalizedDate;
           }
-
           if (datePrefix === currentMonthPrefix) {
             if (strat === '基礎買入' || strat.includes('基礎')) hasBoughtThisMonth = true;
             if (price > maxPriceThisMonth) maxPriceThisMonth = price;
@@ -2816,7 +2755,6 @@ ${macroContextStr}
           }
         }
       });
-
       const isLongBond = isLongTermBond(stockName); const benchmarkYield = isLongBond ? (usBondYields['20Y'] || usBondYields['30Y']) : usBondYields['10Y'];
       const etfData = etfExtraData[symbol];
       const settings = investmentSettings[symbol] || { type: 'CORE', isDCA: false, addon: 'PYRAMID', addon2: 'NONE', autoAnalyze: true };
@@ -2824,23 +2762,19 @@ ${macroContextStr}
       const profileMeta = STRATEGY_PROFILES[profileId];
       const classLabel = `${ASSET_TYPES[profileMeta.type]?.label || '核心資產'} / ${profileMeta.label}`;
       const isDCA = settings.isDCA;
-
       const currentPrice = realTimePrices[symbol] || latest.close; 
       let prevClose = prevDay ? prevDay.close : latest.close;
       const truePrevClose = metaPrevCloseOverride ?? etfData?.prevClose;
       if (truePrevClose !== undefined && truePrevClose !== null && !isNaN(truePrevClose)) prevClose = truePrevClose;
-
       const avgCost = assetInfo ? (assetInfo.isUS ? assetInfo.buyPriceRaw : assetInfo.buyPrice) : 0;
       const bias20Pct = (latest.MA20 && latest.MA20 > 0) ? ((currentPrice - latest.MA20) / latest.MA20) * 100 : null;
       const us10YVal = macroData?.us10Y?.value ?? (usBondYields['10Y'] ? Number(usBondYields['10Y']) : null);
-
       const rc = evaluatePositionRiskControls({
         currentPrice, avgCost, ma60: latest.MA60, atr20: latest.ATR20,
         chartData: data, earliestBuyDate, latestBuyDate, us10YVal,
         isCore: profileMeta.type === 'CORE', profileId, macroData,
         prevYieldRocPaused: yieldRocPaused, persistedRightSideState: rightSideStates[symbol] || null
       });
-
       const {
         isCore, isThemeSatellite, isHighRateEnv, hardStopThreshold, belowMA60,
         isAddOnFrozen, unrealizedRoiPct, recentPeak60d, drawdown60dPct,
@@ -2851,40 +2785,31 @@ ${macroContextStr}
         trailingExitAllPrice, isTrailingStopReduce50, isTrailingStopExitAll,
         isEmergencyExit, sizingInfo, rightSide
       } = rc;
-
       const { volFilter, regime, effectiveMultiplier, adjustedTiers, sizingWeight, sizingReason } = sizingInfo;
       const isRightSideConfirmedBuy = rightSide.status === 'CONFIRMED_BUY';
       const isRightSideWaiting = rightSide.status === 'WAITING';
-
       const trailingStatusText = isTrailingStopArmed
         ? `高層已啟動(曾賺+${peakRoiPct.toFixed(2)}%>=35%｜50%減碼價=${formatPrice(trailingReducePrice)} / 全出清價=${formatPrice(trailingExitAllPrice)}｜目前回撤${waveDrawdownPct.toFixed(2)}%)`
         : isTrailingTier1Armed
           ? `主題衛星第一層已啟動(曾賺+${peakRoiPct.toFixed(2)}%>=20%｜回撤門檻max(8%,2×ATR%)=${tier1DrawdownThreshold.toFixed(2)}%｜25%減碼價=${formatPrice(trailingTier1ReducePrice)}｜目前回撤${waveDrawdownPct.toFixed(2)}%)`
           : `未啟動(波段最高獲利=${peakRoiPct !== null ? (peakRoiPct >= 0 ? '+' : '') + peakRoiPct.toFixed(2) + '%' : '無'}｜${isThemeSatellite ? '+20%啟動第一層' : '+35%啟動'})`;
-
       const atrContextText = isThemeSatellite
         ? `\n- 主題型衛星 20日 ATR 動態波幅通道停損：ATR(20)=${atr20 != null ? formatPrice(atr20) : '無'} (${atr20Pct != null ? atr20Pct.toFixed(2) + '%' : '--'})｜成本停損價(avgCost - ${rc.atrStopMultiplier}×ATR20)=${atrEntryStopPrice != null ? formatPrice(atrEntryStopPrice) : '無'}｜波段通道參考(wavePeak - ${rc.atrStopMultiplier}×ATR20)=${atrChannelStopPrice != null ? formatPrice(atrChannelStopPrice) : '無'}。`
         : '';
-
       const holdingContext = `持倉現況：標的策略類型=${profileMeta.label}、平均成本=${avgCost > 0 ? formatPrice(avgCost) : '無'}、未實現報酬率=${unrealizedRoiPct !== null ? (unrealizedRoiPct >= 0 ? '+' : '') + unrealizedRoiPct.toFixed(2) + '%' : '無'}、波段最高價=${wavePeakPrice > 0 ? formatPrice(wavePeakPrice) : '無'}(距高點回撤${waveDrawdownPct.toFixed(2)}%)、近60日高點=${recentPeak60d > 0 ? formatPrice(recentPeak60d) : '無'}(回落${drawdown60dPct.toFixed(2)}%)、月線乖離=${bias20Pct !== null ? (bias20Pct >= 0 ? '+' : '') + bias20Pct.toFixed(2) + '%' : '無'}、季線狀態=${belowMA60 ? '已跌破MA60' : '站穩MA60之上'}。${atrContextText}\n階梯式移動鎖利狀態：${trailingStatusText}。`;
-
       const rightSideRulePrompt = `【右側確認 (全標的適用)】：
 - 規則：近日跌幅達標(-${adjustedTiers[0]}%)後，首次出現「單日不破前低且收紅 K」或「站上 MA5」。
 - 目前狀態：${rightSide.status === 'CONFIRMED_BUY' ? `✅ 今日首次觸發右側確認買進！(波段觸發日=${rightSide.triggerDate}、確認訊號=${rightSide.confirmReasons.join(' + ')})` : rightSide.status === 'WAITING' ? `⏳ 近日跌幅已達標(${rightSide.triggerDate}，回撤${rightSide.triggerDrawdownPct.toFixed(2)}%)，尚未出現首次不破底收紅 K 或站上 MA5，嚴禁提前左側接刀` : rightSide.status === 'ALREADY_TRIGGERED' ? `ℹ️ 本波首次右側訊號已於 ${rightSide.firstConfirmDate} 出現過，今日非首次訊號，避免重複追價` : `一般觀察中 (距近60日高點回撤 ${rightSide.currentDrawdownPct.toFixed(2)}%，未達 S1 -${adjustedTiers[0]}%)`}。`;
-
       const yieldRocPrompt = `【殖利率動量變化率 (Yield Momentum ROC)】：
 - 規則：10Y 美債近 5 日急升 > +25 bps 時鎖定「暫緩加碼」；客觀「斜率走平」解鎖條件為近 5 日 ROC 回落至 <= +10 bps 或轉負。
 - 目前狀態：${regime.isYieldRocPaused ? `🚫 暫緩加碼鎖定中 (${regime.yieldRocStatusText})` : `✅ 允許正常評估 (${regime.yieldRocStatusText})`}。`;
-
       const spreadCompensationPrompt = `【動態利差補償濾網 (${profileMeta.label})】：
 - 利差情境：${regime.spreadRegimeLabel} (10Y-2Y利差=${regime.spreadVal != null ? regime.spreadVal.toFixed(2) + '%' : '--'}、5日利差變化=${regime.spreadDelta5dBps != null ? (regime.spreadDelta5dBps >= 0 ? '+' : '') + regime.spreadDelta5dBps.toFixed(1) + 'bps' : '--'}、10Y 5日ROC=${regime.roc5dBps != null ? (regime.roc5dBps >= 0 ? '+' : '') + regime.roc5dBps.toFixed(1) + 'bps' : '--'})。
 - 股票牛陡額外濾網：就業濾網(失業率<4.5%且未觸發薩姆規則)=${regime.unrateVal != null ? regime.unrateVal.toFixed(1) + '%' : '--'}/薩姆=${regime.sahmValue != null ? regime.sahmValue.toFixed(2) : '--'}(${regime.jobFilterPass ? '通過' : '未過'})｜波動濾網(VIX自20日高點回落>=10%)=${regime.vixRetreatPct != null ? regime.vixRetreatPct.toFixed(1) + '%' : '--'}(${regime.vixRetreatPass ? '通過' : '未過'})。
 - 本標的適用調整：${sizingReason}；金字塔實際間距 S1:-${adjustedTiers[0]}% / S2:-${adjustedTiers[1]}% / S3:-${adjustedTiers[2]}%；建議加碼權重=${sizingWeight.toFixed(2)}x。`;
-
       const freezeRulePrompt = isAddOnFrozen
         ? `【高利率破季線凍結加碼防線已啟動】：目前 10年期美債殖利率=${rc.us10YVal.toFixed(2)}% (> 4.5%) 且標的跌破季線 MA60，系統全面凍結「加碼1」與「加碼2」機制，嚴禁輸出 ADD_BONUS 與 ADD_ALL！`
         : `【高利率加碼凍結監控】：目前 10年期美債殖利率=${rc.us10YVal !== null ? rc.us10YVal.toFixed(2) + '%' : '無數據'}、季線狀態=${belowMA60 ? '跌破MA60' : '站穩MA60'}。`;
-
       const trailingRuleText = isThemeSatellite
         ? `【主題型衛星三層動態鎖利與 ATR 停損】：
 - ATR 動態波幅通道停損：20日 ATR 倍數 (${rc.atrStopMultiplier}×ATR20｜${isHighRateEnv ? '高利率縮窄' : '常態'})，未達鎖利層前跌破成本停損價(${atrEntryStopPrice != null ? formatPrice(atrEntryStopPrice) : '--'})強制 SELL_ALL。
@@ -2893,16 +2818,13 @@ ${macroContextStr}
 - 第三層鎖利 (+35% 啟動)：回撤達 18% (${formatPrice(trailingExitAllPrice)}) 強制全數出清 (SELL_ALL)。
 以上皆豁免當日下跌禁賣限制！`
         : `【階梯式移動鎖利 (Trailing Stop)】：當波段未實現獲利曾達 +35% 以上，自波段最高價回撤達 12% (${formatPrice(trailingReducePrice)}) 強制啟動第一道 50% 減碼 (REDUCE)；回撤達 18% (${formatPrice(trailingExitAllPrice)}) 強制全數出清 (SELL_ALL)，不再苦候跌破季線且豁免當日下跌禁賣限制！`;
-
       const exitRules = isCore
         ? `${trailingRuleText}\n【核心資產出場紀律】：除觸發上述階梯式移動鎖利(-18%全數出清)外，原則上僅減碼再平衡、禁止任意出清。僅當「未實現報酬率>=+30% 且 (RSI>75 或 月線正乖離>+10% 或 總經紅燈過熱)」或「跌破季線MA60且總經衰退」且今日未跌(現價>=昨收)時，才可輸出 REDUCE 部分減碼。`
         : `${trailingRuleText}\n【主題型衛星出場紀律】：嚴守 ATR 通道停損、分層鎖利與硬停損！${isHighRateEnv ? '（高利率環境 10Y > 4.5%，硬停損門檻已由 -15% 縮窄至 -12%）' : '（常態硬停損門檻 -15%）'}`;
-
       let keyMetrics = "";
       if (assetType === 'ETF' || assetType === 'BOND_ETF') keyMetrics += `\n- 淨值: ${etfData?.nav ? etfData.nav : '無'}`;
       if (assetType === 'BOND' || assetType === 'BOND_ETF' || (assetType === 'ETF' && etfData?.yield)) keyMetrics += `\n- 殖利率: ${etfData?.yield ? (etfData.yield < 1 ? etfData.yield*100 : etfData.yield).toFixed(2)+'%' : '無'}`;
       if (assetType === 'BOND' || assetType === 'BOND_ETF' || isUsAsset(symbol)) keyMetrics += `\n- 基準殖利率: ${benchmarkYield || '無'}`;
-
       const allowSellAll = !isCore || isTrailingStopArmed;
       const addBlockedByMacro = isAddOnFrozen || regime.isYieldRocPaused;
       let dcaStrategy = "";
@@ -2910,7 +2832,6 @@ ${macroContextStr}
       let allowedSignals = allowSellAll ? "ADD_ALL/ADD_BASIC/ADD_BONUS/REDUCE/SELL_ALL/HOLD" : "ADD_ALL/ADD_BASIC/ADD_BONUS/REDUCE/HOLD";
       let restrictAddAll = false;
       let addOnConstraint = `\n加碼鐵律：當月已加碼 ${addOnCountThisMonth} 次 (上限2次)，當月最高買價 ${maxPriceThisMonth > 0 ? maxPriceThisMonth.toFixed(2) : '無'}。若現價大於當月最高買價，或加碼次數已達2次，絕對禁止加碼(僅能輸出HOLD/REDUCE${allowSellAll ? '/SELL_ALL' : ''})。`;
-
       if (isDCA && hasBoughtThisMonth) {
         restrictAddAll = true;
         allowedSignals = (addBlockedByMacro || isRightSideWaiting)
@@ -2939,7 +2860,6 @@ ${macroContextStr}
         dcaStrategy = `3. 【單筆投入】：純粹依據加碼條件(${ADDON_LABELS[settings.addon]||'無'}, ${ADDON_LABELS[settings.addon2]||'無'})、右側確認與出場紀律尋找買賣點。`;
         signalRules = `【單筆投入規則】嚴格限制只能輸出以下之一：${allowedSignals}。`;
       }
-
       const startDate = data[0]?.date || '未知';
       const endDate = latest.date;
       const timeframeMap = { '1y_1d': '1年日線', '5y_1wk': '5年週線', '10y_1mo': '10年月線' };
@@ -2954,20 +2874,16 @@ ${macroContextStr}
   1. 基礎投資 (ADD_BASIC)：核心維持紀律；紅燈>=2時衛星須確認布林下緣/KD超賣才買。
   2. 加碼投資 (ADD_BONUS/ADD_ALL)：紅燈>=2時保留現金優先；寬鬆復甦/穩健擴張時積極分批。
   3. 減碼投資 (REDUCE)：紅燈>=2時衛星獲利>=+15%轉弱即可提前減碼；紅燈=0避免輕易賣飛。`;
-
       const volFilterPrompt = volFilter.isHighVol
         ? `【動態波動度濾網已啟動】：VIX=${volFilter.vixVal.toFixed(2)} > 25，基準間距擴大 1.5 倍（結合利差補償綜合 ${effectiveMultiplier.toFixed(1)}x，S1:-${adjustedTiers[0]}%/S2:-${adjustedTiers[1]}%/S3:-${adjustedTiers[2]}%）。`
         : `【動態波動度濾網】：VIX=${volFilter.vixVal !== null ? volFilter.vixVal.toFixed(2) : '無'} <= 25（結合利差補償綜合 ${effectiveMultiplier.toFixed(1)}x，S1:-${adjustedTiers[0]}%/S2:-${adjustedTiers[1]}%/S3:-${adjustedTiers[2]}%）。`;
-
       const priceRuleNote = isRightSideConfirmedBuy
         ? `鐵律：目前【右側確認買進觸發】，豁免「現價>=昨收禁買」限制！`
         : `鐵律：現價>=昨收絕對禁買(HOLD/REDUCE${allowSellAll ? '/SELL_ALL' : ''})；現價<昨收絕對禁賣(HOLD/ADD，觸及ATR停損/硬停損/移動鎖利除外)。`;
-
       let prompt = "";
       if (customAnalysisType === 'STRATEGY_BACKTEST') {
         prompt = `角色：量化策略研究員與專業分析師。
 請執行【回測交易策略】：評估［${strategyDesc}］在［${symbol} (${stockName})］於［${periodStr}］內的表現（計算交易次數、勝率、平均獲利/虧損、最大回撤、獲利因子及不同利差/波動環境下之失效情境）。
-
 當前最新技術面、持倉與總經環境參考：
 最新K線日期:${dataDate} 昨收:${formatPrice(prevClose)} 現價:${formatPrice(currentPrice)}
 ${holdingContext}
@@ -2983,16 +2899,13 @@ ${exitRules}
 指標：MA5=${latest.MA5?formatPrice(latest.MA5):'-'}, MA20=${latest.MA20?formatPrice(latest.MA20):'-'}, MA60=${latest.MA60?formatPrice(latest.MA60):'-'}, ATR20=${atr20?formatPrice(atr20):'-'}, KD(${latest.K?formatPrice(latest.K):'-'},${latest.D?formatPrice(latest.D):'-'}), MACD=${latest.OSC?formatPrice(latest.OSC):'-'}, RSI=${latest.RSI6?formatPrice(latest.RSI6):'-'}, 布林下=${latest.BBL?formatPrice(latest.BBL):'-'}
 ${priceRuleNote}${addOnConstraint}
 ${signalRules}
-
 嚴格格式輸出(無Markdown)：
 [SUMMARY] (50字策略回測簡評與當下建議，須說明策略類型與總經濾網影響)
 [DETAIL] (詳細回測分析報告，須明確說明景氣儀表板、殖利率ROC、利差補償與右側確認狀態對本次決策之影響)
 [SIGNAL] (僅輸出 ${allowedSignals} 之一)`;
       } else {
         prompt = `角色：專業股票研究與技術分析師。深度分析 ${symbol}(${stockName})(${assetType} / ${profileMeta.label})。
-
 請綜合以下三大核心維度產出【綜合趨勢分析】：
-
 【維度 1：技術面、籌碼與操作策略】
 投資定位：${classLabel}。模式：${dcaStrategy}
 最新K線日期:${dataDate} 昨收:${formatPrice(prevClose)} 現價:${formatPrice(currentPrice)}
@@ -3010,20 +2923,16 @@ ${exitRules}
 ${priceRuleNote}${addOnConstraint}
 濾網：1.大波動(MACD綠柱收斂/DIF金叉) 2.小波動(布林下緣) 3.大盤ETF(KD<20) 4.科技ETF(折價/RSI<30) 5.債券ETF(殖利率創高)。
 策略要求：請明確說明「${profileMeta.label}」專屬策略（右側確認狀態、10Y美債ROC斜率解鎖、動態利差補償熊陡/牛陡與就業/波動濾網、主題衛星ATR停損與分層鎖利）及「景氣儀表板定位」如何影響本次決策，並提供【預估加碼目標價/權重】與【減碼/停損/移動鎖利防線價】。
-
 【維度 2：看懂市場正在定價什麼】
 分析［${symbol} (${stockName}) / ${category}］最新財報、財測、估值、競爭地位與總經定價；整理 3 個利多催化因素與 3 個最大風險。
-
 【維度 3：把新聞轉化為市場影響】
 整理近期影響［${symbol} (${stockName}) / ${category}］的重要新聞（發生什麼事、為何關注、短/長期影響、影響財務指標、隱含假設）。
-
 ${signalRules}
 嚴格格式輸出(無Markdown)：
 [SUMMARY] (50字綜合趨勢簡評，須點出景氣儀表板、ROC/利差濾網與右側確認影響)
 [DETAIL] (包含上述三大維度的完整詳細分析報告)
 [SIGNAL] (僅輸出 ${allowedSignals} 之一)`;
       }
-
       try {
         const MAX_VOTES = 3; let results = [];
         for (let i = 1; i <= MAX_VOTES; i++) {
@@ -3039,18 +2948,14 @@ ${signalRules}
             if (String(e.message).includes('AbortError')) throw e;
           }
         }
-
         if (results.length === 0) throw new Error("所有 AI 分析投票皆失敗");
-
         let signalCounts = {}; let maxCount = 0; let majoritySignal = 'HOLD';
         results.forEach(r => { signalCounts[r.signal] = (signalCounts[r.signal] || 0) + 1; });
         Object.keys(signalCounts).forEach(sig => { if (signalCounts[sig] > maxCount) { maxCount = signalCounts[sig]; majoritySignal = sig; } });
-
         const finalResult = results.find(r => r.signal === majoritySignal) || results[0];
         const blockAddByPrice = currentPrice >= prevClose && !isRightSideConfirmedBuy;
         const blockReduceByPrice = currentPrice < prevClose;
         const blockAddByRule = (addOnCountThisMonth >= 2) || (maxPriceThisMonth > 0 && currentPrice > maxPriceThisMonth);
-
         if (isTrailingStopExitAll) {
             finalResult.signal = 'SELL_ALL';
             finalResult.summary = `【階梯鎖利第三層強制出清】波段最高曾賺 +${peakRoiPct.toFixed(1)}%(>=35%)，現自高點(${formatPrice(wavePeakPrice)})回撤 ${Math.abs(waveDrawdownPct).toFixed(1)}%(>=18%)，強制全數出清！ ` + finalResult.summary;
@@ -3134,7 +3039,6 @@ ${signalRules}
                 majoritySignal = 'ADD_BONUS';
             }
         }
-
         if (isRightSideConfirmedBuy && finalResult.signal.includes('ADD')) {
           finalResult.summary = `【右側確認首次買進(${rightSide.confirmReasons.join('/')})｜權重${sizingWeight.toFixed(2)}x】` + finalResult.summary;
           persistRightSideState(symbol, { pendingBuy: false, lastConfirmedDate: dataDate });
@@ -3146,15 +3050,12 @@ ${signalRules}
             triggerDrawdownPct: rightSide.triggerDrawdownPct
           });
         }
-
         const modePrefix = customAnalysisType === 'STRATEGY_BACKTEST' ? '【策略回測】' : '';
         const consensusSummary = `${modePrefix}【多數決共識 (${maxCount}/${results.length})】${finalResult.summary}`;
-
         if (activeHistorySymbolRef.current === symbol && !signal.aborted && aiAnalysisType === customAnalysisType) {
           setAiSummary(consensusSummary); setAiDetail(finalResult.detail); setAiSignals(prev => ({ ...prev, [cacheKey]: majoritySignal }));
           setUsedModel(finalResult.model); setIsDetailExpanded(true); 
         }
-
         if (!signal.aborted) {
           updateAiCache(cacheKey, { summary: consensusSummary, detail: finalResult.detail, signal: majoritySignal, model: finalResult.model }, dataDate); 
           if (customAnalysisType !== 'STRATEGY_BACKTEST') {
@@ -3173,14 +3074,12 @@ ${signalRules}
       delete analysisInProgressRef.current[symbol]; 
     }
   };
-
   const applyExistingReportForSymbol = useCallback((symbol, type) => {
     if (!symbol) return;
     const currentType = type || aiAnalysisType;
     const today = getTodayDate();
     const cache = getAiCache();
     const pureCode = getPureCode(symbol);
-
     if (currentType === 'STRATEGY_BACKTEST') {
       const cacheKey = `${symbol}_BACKTEST`;
       if (cache[cacheKey] && cache[cacheKey].date === today && (cache[cacheKey].summary || cache[cacheKey].detail)) {
@@ -3194,7 +3093,6 @@ ${signalRules}
     } else {
       const latestCloudReports = cloudReportsRef.current || {};
       const cloudRep = latestCloudReports[symbol] || latestCloudReports[pureCode] || cloudReports[symbol] || cloudReports[pureCode];
-
       if (cache[symbol] && cache[symbol].date === today && (cache[symbol].summary || cache[symbol].detail)) {
         setAiSummary(String(cache[symbol].summary)); setAiDetail(String(cache[symbol].detail));
         if (cache[symbol].signal) setAiSignals(prev => ({ ...prev, [symbol]: cache[symbol].signal }));
@@ -3208,11 +3106,9 @@ ${signalRules}
       }
     }
   }, [cloudReports, aiAnalysisType]);
-
   useEffect(() => {
     if (selectedHistorySymbol && !isAiSummarizing) applyExistingReportForSymbol(selectedHistorySymbol, aiAnalysisType);
   }, [cloudReports, selectedHistorySymbol, isAiSummarizing, applyExistingReportForSymbol, aiAnalysisType]);
-
   useEffect(() => {
     const timer = setInterval(() => {
       if (isUiLocked || isAutoBatchRunning || !enableWebAutoAnalysis) return; 
@@ -3228,7 +3124,6 @@ ${signalRules}
     }, 60000);
     return () => clearInterval(timer);
   }, [tradableSymbols, isUiLocked, isAutoBatchRunning, enableWebAutoAnalysis]);
-
   const startAutoBatchAnalysis = async (runType) => {
     if (tradableSymbols.length === 0 || !geminiApiKey) return;
     setIsAutoBatchRunning(true);
@@ -3263,7 +3158,6 @@ ${signalRules}
       setToast("✅ 全盤自動分析與儲存完成！");
     } catch (e) { setToast("❌ 自動分析中斷發生錯誤"); } finally { setIsAutoBatchRunning(false); setAutoBatchProgress(''); }
   };
-
   const fetchHistoricalData = async (symbol, tf) => {
     if (!symbol || symbol.includes('TD') || symbol === '定存') return;
     if (activeHistorySymbolRef.current === symbol) { setHistoryLoading(true); setHistoryError(null); setIsAiSummarizing(false); }
@@ -3285,7 +3179,6 @@ ${signalRules}
             close: c, high: h, low: quote.low[i] ?? c, open: quote.open[i] ?? c, volume: quote.volume?.[i] || 0, ts: ts * 1000
           };
         }).filter(Boolean);
-
         const manualKLines = JSON.parse(localStorage.getItem('investment_manual_klines') || '{}');
         const symbolManualData = manualKLines[symbol] || {};
         Object.keys(symbolManualData).forEach(date => {
@@ -3320,7 +3213,6 @@ ${signalRules}
       if (activeHistorySymbolRef.current === symbol) { setHistoryLoading(false); }
     }
   };
-
   useEffect(() => {
     if (activeTab === 'history' && selectedHistorySymbol) {
       if (activeHistorySymbolRef.current !== selectedHistorySymbol) activeHistorySymbolRef.current = selectedHistorySymbol;
@@ -3337,7 +3229,6 @@ ${signalRules}
       }
     }
   }, [activeTab, selectedHistorySymbol, timeframe, cloudReports]); 
-
   const performFetch = async (url) => {
     setLoading(true); setError(null); setUpdateError(null); setRealTimePrices({}); setHistoricalData({}); setPortfolioHealth(null);
     let cleanUrl = url ? String(url).trim() : '';
@@ -3390,7 +3281,6 @@ ${signalRules}
       }
     } catch (e) { setError(`讀取失敗: ${e.message}`); setLoading(false); }
   };
-
   const handleFetchButton = () => { 
     localStorage.setItem('gemini_api_key', geminiApiKey); localStorage.setItem('gemini_model', selectedModel); localStorage.setItem('fee_discount', feeDiscount); localStorage.setItem('custom_proxy_url', customProxyUrl); localStorage.setItem('gas_webapp_url', gasWebAppUrl); localStorage.setItem('investment_report_sheet_url', reportSheetUrl); localStorage.setItem('investment_sort_config', JSON.stringify(sortConfig));
     if (customOrder.length > 0) localStorage.setItem('investment_custom_order', JSON.stringify(customOrder));
@@ -3399,7 +3289,6 @@ ${signalRules}
     if (!sheetUrl) { if (rawData.length > 0) processData(rawData, realTimePrices, etfExtraData); return; } 
     performFetch(sheetUrl); 
   };
-
   const handleChatSend = async () => {
     if (!chatInput.trim() || !geminiApiKey) return;
     const userMsg = { role: 'user', content: chatInput }; setChatMessages(prev => [...prev, userMsg]); setChatInput(''); setIsChatLoading(true);
@@ -3419,7 +3308,6 @@ ${signalRules}
       const { text: reply } = await callGeminiWithFallback(prompt); setChatMessages(prev => [...prev, { role: 'assistant', content: reply }]);
     } catch (err) { setChatMessages(prev => [...prev, { role: 'assistant', content: `抱歉，AI 暫時無法回應 (${String(err.message)})` }]); } finally { setIsChatLoading(false); }
   };
-
   const handleSettingChange = (symbol, key, value) => {
     const holding = aggregatedHoldings.find(h => h['標的'] === symbol);
     const currentSettings = investmentSettings[symbol] || {
@@ -3456,12 +3344,10 @@ ${signalRules}
       syncAutoSettingToSheet(symbol, value);
     }
   };
-
   const requestSort = (key) => {
     let direction = 'desc'; if (sortConfig.key === key && sortConfig.direction === 'desc') direction = 'asc';
     const newSortConfig = { key, direction }; setSortConfig(newSortConfig); localStorage.setItem('investment_sort_config', JSON.stringify(newSortConfig));
   };
-
   const moveItem = (symbol, direction) => {
     if (sortConfig.key !== 'manual') { const manualConfig = { key: 'manual', direction: 'asc' }; setSortConfig(manualConfig); localStorage.setItem('investment_sort_config', JSON.stringify(manualConfig)); }
     setCustomOrder(prev => {
@@ -3472,7 +3358,6 @@ ${signalRules}
       localStorage.setItem('investment_custom_order', JSON.stringify(newOrder)); return newOrder;
     });
   };
-
   const handleAddPatch = () => {
     if (!patchDate || !patchPrice || !selectedHistorySymbol) { setToast('請至少輸入日期與收盤價'); return; }
     const c = parseFloat(patchPrice);
@@ -3489,7 +3374,6 @@ ${signalRules}
     setToast(`已新增/覆寫 ${selectedHistorySymbol} (${patchDate}) K線數據，重新計算指標中...`);
     setHistoricalData(prev => { const next = { ...prev }; delete next[`${selectedHistorySymbol}_${timeframe}`]; return next; });
   };
-
   const handleDeletePatch = (date) => {
     if (!selectedHistorySymbol) return;
     const currentObj = JSON.parse(localStorage.getItem('investment_manual_klines') || '{}');
@@ -3498,18 +3382,15 @@ ${signalRules}
       setHistoricalData(prev => { const next = { ...prev }; delete next[`${selectedHistorySymbol}_${timeframe}`]; return next; });
     }
   };
-
   const SortIcon = ({ columnKey }) => {
     if (sortConfig.key !== columnKey) return <ArrowUpDown className="w-3 h-3 ml-1 text-slate-600 opacity-50" />;
     return sortConfig.direction === 'asc' ? <ArrowUp className="w-3 h-3 ml-1 text-blue-400" /> : <ArrowDown className="w-3 h-3 ml-1 text-blue-400" />;
   };
-
   useEffect(() => {
     const savedUrl = localStorage.getItem('investment_sheet_url'); const savedReportUrl = localStorage.getItem('investment_report_sheet_url'); const savedGasUrl = localStorage.getItem('gas_webapp_url'); const savedKey = localStorage.getItem('gemini_api_key'); const savedModel = localStorage.getItem('gemini_model'); const savedDiscount = localStorage.getItem('fee_discount'); const savedSort = localStorage.getItem('investment_sort_config'); const savedOrder = localStorage.getItem('investment_custom_order'); const savedSettings = localStorage.getItem('investment_settings'); const savedClassifications = localStorage.getItem('investment_asset_classifications'); const savedProxyUrl = localStorage.getItem('custom_proxy_url'); const savedManualKLines = localStorage.getItem('investment_manual_klines'); const savedSyncedReports = localStorage.getItem('alpha_synced_cloud_reports');
     const savedWebAuto = localStorage.getItem('enable_web_auto_analysis');
     const savedRightSide = localStorage.getItem('alpha_right_side_states');
     const savedYieldRocPaused = localStorage.getItem('alpha_yield_roc_paused');
-
     if (savedKey) setGeminiApiKey(savedKey);
     if (savedReportUrl) setReportSheetUrl(savedReportUrl);
     if (savedGasUrl) setGasWebAppUrl(savedGasUrl);
@@ -3521,7 +3402,6 @@ ${signalRules}
     const isValidModel = AVAILABLE_MODELS.some(m => m.id === savedModel); setSelectedModel(savedModel && isValidModel ? savedModel : AVAILABLE_MODELS[0].id);
     if (savedDiscount) setFeeDiscount(parseFloat(savedDiscount)); if (savedSort) setSortConfig(JSON.parse(savedSort)); if (savedOrder) setCustomOrder(JSON.parse(savedOrder)); if (savedProxyUrl) setCustomProxyUrl(savedProxyUrl); if (savedManualKLines) setManualKLinesState(JSON.parse(savedManualKLines));
     if (savedWebAuto !== null) setEnableWebAutoAnalysis(savedWebAuto === 'true');
-
     let initialSettings = {};
     let settingsMigrated = false;
     if (savedSettings) {
@@ -3547,18 +3427,14 @@ ${signalRules}
     }
     setInvestmentSettings(initialSettings);
     const flatClass = {}; Object.keys(initialSettings).forEach(key => { flatClass[key] = initialSettings[key].type; }); setAssetClassifications(flatClass);
-
     const cache = getAiCache(); const signals = {}; Object.keys(cache).forEach(key => { if (cache[key].signal) signals[key] = cache[key].signal; }); setAiSignals(signals);
     const today = getTodayDate(); let cacheModified = false; Object.keys(cache).forEach(key => { if (cache[key].date !== today) { delete cache[key]; cacheModified = true; } }); if (cacheModified) localStorage.setItem('gemini_analysis_cache', JSON.stringify(cache));
-
     fetchMacroData(false, savedGasUrl || '');
     if (savedUrl) { setSheetUrl(savedUrl); performFetch(savedUrl); } else { processData(DEMO_DATA, {}); fetchRealTimePrices(DEMO_DATA); }
   }, []);
-
   const endIdx = zoom.endIndex === null ? currentChartData.length : Math.min(zoom.endIndex, currentChartData.length);
   const startIdx = Math.max(0, endIdx - zoom.count);
   const displayChartData = currentChartData.slice(startIdx, endIdx);
-
   const safeHoverIndex = (hoverIndex !== null && hoverIndex >= 0 && hoverIndex < displayChartData.length) ? hoverIndex : null;
   const activeIdx = safeHoverIndex !== null ? safeHoverIndex : Math.max(0, displayChartData.length - 1);
   const activeCandle = displayChartData[activeIdx] || { open: 0, high: 0, low: 0, close: 0, volume: 0, ts: Date.now(), date: '' };
@@ -3567,18 +3443,15 @@ ${signalRules}
   const safeLow = activeCandle.low ?? activeCandle.close ?? 0;
   const safeClose = activeCandle.close ?? 0;
   const prevC = activeIdx > 0 && displayChartData[activeIdx - 1] ? (displayChartData[activeIdx - 1].close ?? safeOpen) : safeOpen;
-
   const activeChange = safeClose - prevC;
   const activeChangePercent = prevC > 0 ? (activeChange / prevC) * 100 : 0;
   const activeColorClass = activeChange > 0 ? 'text-red-500' : activeChange < 0 ? 'text-green-500' : 'text-white';
   const activeSign = activeChange > 0 ? '▲ ' : activeChange < 0 ? '▼ ' : '';
-
   const formattedHoverDate = activeCandle.date ? activeCandle.date.replace(/-/g, '/') : (() => {
     const dObj = activeCandle.ts ? new Date(activeCandle.ts) : new Date();
     return `${dObj.getFullYear()}/${String(dObj.getMonth()+1).padStart(2,'0')}/${String(dObj.getDate()).padStart(2,'0')}`;
   })();
   const dateStr = safeHoverIndex !== null ? formattedHoverDate : `最新 (${formattedHoverDate})`;
-
   const currentMA5 = activeCandle.MA5 || 0;
   const currentMA20 = activeCandle.MA20 || 0;
   const currentMA60 = activeCandle.MA60 || 0;
@@ -3592,10 +3465,8 @@ ${signalRules}
   const currentRSI = activeCandle.RSI14 || 50;
   const currentATR20 = activeCandle.ATR20 || 0;
   const currentATR20Pct = activeCandle.ATR20Pct || 0;
-
   const bias20 = currentMA20 > 0 ? ((safeClose - currentMA20) / currentMA20) * 100 : 0;
   const stockPrice = currentChartData.length > 0 ? (currentChartData[currentChartData.length - 1].close ?? 0) : 0;
-
   const currentRiskControls = (() => {
     const assetInfo = tradableSymbols.find(t => t['標的'] === selectedHistorySymbol);
     const settings = investmentSettings[selectedHistorySymbol] || { type: 'CORE' };
@@ -3623,7 +3494,6 @@ ${signalRules}
       persistedRightSideState: rightSideStates[selectedHistorySymbol] || null
     });
   })();
-
   const bodySize = Math.abs(safeClose - safeOpen);
   const upperShadow = safeHigh - Math.max(safeOpen, safeClose);
   const lowerShadow = Math.min(safeOpen, safeClose) - safeLow;
@@ -3642,7 +3512,6 @@ ${signalRules}
   const winRate = last10.length > 0 ? Math.round((winDays / last10.length) * 100) : 50;
   const volMA5 = displayChartData.length >= 5 ? displayChartData.slice(-5).reduce((acc, curr) => acc + (curr.volume || 0), 0) / 5 : (activeCandle.volume || 0);
   const isVolUp = (activeCandle.volume || 0) > volMA5;
-
   let paddedMin = 0, paddedMax = 0, mapPriceY = () => 0;
   if (displayChartData.length > 0) {
     const allLows = displayChartData.map(d => d.low ?? d.close ?? 0);
@@ -3656,7 +3525,6 @@ ${signalRules}
     const paddedRange = paddedMax - paddedMin || 1;
     mapPriceY = (val) => 280 - (((val ?? paddedMin) - paddedMin) / paddedRange) * 260;
   }
-
   return (
     <div className="min-h-screen bg-slate-900 text-slate-100 font-sans pb-20 md:pb-0">
       {toast && <Toast message={toast} onClose={() => setToast(null)} />}
@@ -3670,17 +3538,14 @@ ${signalRules}
           <div className="flex space-x-4">{['overview', 'history', 'chat', 'holdings', 'config'].map(tab => (<button key={tab} onClick={() => setActiveTab(tab)} className={`px-3 py-2 rounded-md text-sm font-medium transition-colors ${activeTab === tab ? 'bg-slate-900 text-blue-400' : 'text-slate-300 hover:bg-slate-700'}`}>{tab === 'overview' ? '資產總覽' : tab === 'history' ? '歷史走勢' : tab === 'chat' ? 'AI 助理' : tab === 'holdings' ? '持股明細' : '設定'}</button>))}</div>
         </div>
       </nav>
-
       <div className="md:hidden fixed bottom-0 left-0 right-0 bg-slate-800 border-t border-slate-700 z-50 flex justify-around py-3 pb-safe">
         {[ { id: 'overview', icon: PieIcon, label: '總覽' }, { id: 'history', icon: LineIcon, label: '走勢' }, { id: 'chat', icon: MessageSquare, label: 'AI助理' }, { id: 'holdings', icon: FileText, label: '明細' }, { id: 'config', icon: Settings, label: '設定' } ].map(tab => (<button key={tab.id} onClick={() => setActiveTab(tab.id)} className={`flex flex-col items-center justify-center w-full ${activeTab === tab.id ? 'text-blue-400' : 'text-slate-400'}`}><tab.icon className="h-6 w-6 mb-1" /><span className="text-[10px]">{String(tab.label)}</span></button>))}
       </div>
-
       <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-4 md:py-8">
         {priceLoading && (
           <div className="mb-6 bg-blue-900/30 border border-blue-500/30 rounded-lg p-3 flex items-center justify-between animate-pulse"><div className="flex items-center"><Loader2 className="w-5 h-5 text-blue-400 animate-spin mr-3" /><span className="text-sm text-blue-200">{loadingMessage}</span></div><button onClick={() => { if (globalAbortRef.current) { globalAbortRef.current.abort(); } setPriceLoading(false); setUpdateError('已手動取消資料更新'); }} className="text-xs bg-red-900/50 text-red-200 px-2 py-1 rounded border border-red-500/50 flex items-center hover:bg-red-900/70"><XCircle className="w-3 h-3 mr-1" />停止</button></div>
         )}
         {updateError && <div className="mb-6 bg-red-900/30 border border-red-500/30 rounded-lg p-3 flex items-center"><AlertTriangle className="w-5 h-5 text-red-400 mr-3 flex-shrink-0" /><span className="text-sm text-red-200">{String(updateError)}</span></div>}
-
         {activeTab === 'overview' && (
           <div className="space-y-8">
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -3688,7 +3553,6 @@ ${signalRules}
                 <div key={idx} className="bg-slate-800 p-5 rounded-xl border border-slate-700 shadow flex items-center"><div className={`flex-shrink-0 ${item.bg} rounded-md p-3`}><item.icon className={`h-6 w-6 ${item.iColor}`} /></div><div className="ml-5 flex-1 min-w-0"><p className="text-sm font-medium text-slate-400 truncate">{String(item.label)}</p><p className={`${getResponsiveFontSize(item.value)} font-bold ${item.color} whitespace-nowrap overflow-hidden text-ellipsis`}>{String(item.value)}</p></div></div>
               ))}
             </div>
-
             {(() => {
               const y10Val = macroData?.us10Y?.value ?? (usBondYields['10Y'] ? Number(usBondYields['10Y']) : null);
               const advice = evaluateMacroAdvice(macroData, y10Val);
@@ -3707,7 +3571,6 @@ ${signalRules}
 				</p>
               );
             })()}
-
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
               <div className="bg-slate-800 p-6 rounded-xl border border-slate-700 shadow-lg">
                 <h3 className="text-lg font-semibold text-white mb-4 flex items-center"><PieIcon className="w-5 h-5 mr-2 text-blue-400" /> 資產類別配置</h3>
@@ -3726,7 +3589,6 @@ ${signalRules}
                 </div>
               </div>
             </div>
-
             <div className="bg-gradient-to-br from-slate-800 to-slate-900 p-6 rounded-xl border border-slate-700 shadow-lg relative overflow-hidden">
               <div className="absolute top-0 right-0 w-64 h-64 bg-purple-500/10 rounded-full blur-3xl -mr-16 -mt-16 pointer-events-none"></div>
               <div className="flex flex-col md:flex-row justify-between items-start md:items-center mb-6 z-10 relative">
@@ -3748,7 +3610,6 @@ ${signalRules}
             </div>
           </div>
         )}
-
         {activeTab !== 'overview' && activeTab !== 'chat' && (
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4 mb-8">
             {[ { label: '總資產現值', value: formatCurrency(summary.totalValue), icon: DollarSign, color: 'text-yellow-400', bg: 'bg-blue-900/50', iColor: 'text-blue-400' }, { label: '投入成本', value: formatCurrency(summary.totalCost), icon: Briefcase, color: 'text-white', bg: 'bg-purple-900/50', iColor: 'text-purple-400' }, { label: '未實現淨損益 (已扣稅費)', value: `${summary.totalPL > 0 ? '+' : ''}${formatCurrency(summary.totalPL)}`, icon: summary.totalPL >= 0 ? ArrowUpCircle : ArrowDownCircle, color: summary.totalPL >= 0 ? 'text-red-500' : 'text-green-500', bg: summary.totalPL >= 0 ? 'bg-red-900/30' : 'bg-green-900/30', iColor: summary.totalPL >= 0 ? 'text-red-500' : 'text-green-500' }, { label: '投資報酬率 (ROI)', value: `${summary.totalROI > 0 ? '+' : ''}${formatPercent(summary.totalROI)}`, icon: PieIcon, color: summary.totalROI >= 0 ? 'text-red-500' : 'text-green-500', bg: 'bg-slate-700', iColor: 'text-slate-300' } ].map((item, idx) => (
@@ -3756,7 +3617,6 @@ ${signalRules}
             ))}
           </div>
         )}
-
         {activeTab === 'chat' && (
           <div className="max-w-4xl mx-auto h-[70vh] flex flex-col bg-slate-800 rounded-xl border border-slate-700 shadow-lg overflow-hidden">
             <div className="p-4 border-b border-slate-700 bg-slate-900/50 flex items-center"><Bot className="w-6 h-6 text-purple-400 mr-2" /><h3 className="font-semibold text-white">AI 投資顧問</h3></div>
@@ -3769,7 +3629,6 @@ ${signalRules}
             </div>
           </div>
         )}
-
         {activeTab === 'history' && (
           <div className="flex flex-col lg:grid lg:grid-cols-4 gap-6 h-full pb-20 md:pb-0 items-start">
             <div className={`lg:col-span-1 w-full bg-slate-800 rounded-xl border border-slate-700 shadow-lg overflow-hidden flex flex-col h-48 lg:h-[calc(100vh-7rem)] lg:sticky lg:top-20 flex-none transition-opacity duration-300 ${isUiLocked ? 'opacity-50 pointer-events-none' : 'opacity-100'}`}>
@@ -3791,7 +3650,6 @@ ${signalRules}
                 })}
               </div>
             </div>
-
             <div className="lg:col-span-3 w-full flex flex-col relative h-auto gap-4">
               <div className="flex flex-col md:flex-row justify-between items-start md:items-center border border-slate-700 bg-slate-800 rounded-xl p-3 shadow-lg gap-4">
                 <div className="flex items-center gap-3 flex-wrap">
@@ -3805,7 +3663,6 @@ ${signalRules}
                   </div>
                   {historyError && <span className="ml-2 text-[10px] text-red-400 bg-red-950/30 px-1.5 py-0.5 rounded border border-red-900/50">{String(historyError)}</span>}
                 </div>
-
                 <div className={`flex items-center gap-4 flex-wrap ${isUiLocked ? 'opacity-50 pointer-events-none' : ''}`}>
                   <div className="flex bg-slate-900 rounded-lg border border-slate-700 p-0.5">
                     {[{ id: '1y_1d', label: '1年日線' }, { id: '5y_1wk', label: '5年週線' }, { id: '10y_1mo', label: '10年月線' }].map(tf => (
@@ -3827,7 +3684,6 @@ ${signalRules}
                   </button>
                 </div>
               </div>
-
               {historyLoading ? (
                 <div className="flex-1 flex items-center justify-center min-h-[400px] bg-slate-800 border border-slate-700 rounded-xl"><div className="flex flex-col items-center"><Loader2 className="w-10 h-10 text-blue-500 animate-spin mb-3" /><span className="text-blue-300">計算技術指標中...</span></div></div>
               ) : currentChartData && currentChartData.length > 0 ? (
@@ -3846,7 +3702,6 @@ ${signalRules}
                         <span className="animate-pulse text-blue-400 opacity-70">💡 滾輪/雙指可縮放，拖曳可平移</span>
                       </div>
                     </div>
-
                     <div className="relative flex-1 p-2 flex h-full overflow-hidden">
                       <div className="w-28 border-r border-slate-700/50 pr-2 flex flex-col gap-1 text-[11px] font-mono shrink-0 z-10 bg-slate-800">
                         <div className={`border-b border-slate-700 pb-1 mb-1 whitespace-nowrap text-[10px] ${safeHoverIndex !== null ? 'text-blue-400 font-bold' : 'text-slate-300'}`}>{dateStr}</div>
@@ -3860,7 +3715,6 @@ ${signalRules}
                         <TextRow label="ATR%" value={currentATR20Pct > 0 ? `${currentATR20Pct.toFixed(1)}%` : '--'} valueColor="text-amber-300" />
                         <TextRow label="布林上" value={currentBBUpper > 0 ? currentBBUpper.toFixed(2) : '--'} valueColor="text-slate-300" />
                         <TextRow label="布林下" value={currentBBLower > 0 ? currentBBLower.toFixed(2) : '--'} valueColor="text-slate-300" />
-
                         {activeCandle.buyAction && (
                           <div className="mt-1 border-t border-slate-700 pt-1 bg-slate-900/80 -mx-1 px-1.5 pb-1 rounded shadow-inner">
                             <div className="text-[10px] text-purple-400 font-bold mb-0.5">💰 投資紀錄</div>
@@ -3869,7 +3723,6 @@ ${signalRules}
                             <TextRow label="買價" value={String(activeCandle.buyAction['價格'] ?? '')} valueColor="text-yellow-400" />
                           </div>
                         )}
-
                         <div className="flex gap-1 mb-1 mt-1">
                           <button onClick={() => setActiveSubChart('MACD')} className={`flex-1 py-1 rounded text-[10px] ${activeSubChart === 'MACD' ? 'bg-blue-600 text-white' : 'bg-slate-700 text-slate-400 hover:bg-slate-600'}`}>MACD</button>
                           <button onClick={() => setActiveSubChart('KD')} className={`flex-1 py-1 rounded text-[10px] ${activeSubChart === 'KD' ? 'bg-blue-600 text-white' : 'bg-slate-700 text-slate-400 hover:bg-slate-600'}`}>KD</button>
@@ -3879,7 +3732,6 @@ ${signalRules}
                         {activeSubChart === 'KD' && (<><TextRow label="K(9)" value={currentK.toFixed(1)} valueColor="text-yellow-400" /><TextRow label="D(9)" value={currentD.toFixed(1)} valueColor="text-blue-400" /></>)}
                         {activeSubChart === 'RSI' && <TextRow label="RSI(14)" value={currentRSI.toFixed(1)} valueColor="text-purple-400" />}
                       </div>
-
                       <div className="flex-1 relative bg-slate-900/30 overflow-hidden cursor-crosshair ml-1 touch-none" ref={svgRef} onMouseDown={handleMouseDown} onMouseUp={handleMouseUp} onMouseLeave={handleMouseLeave} onMouseMove={handleMouseMove} onWheel={handleWheel} onTouchStart={handleTouchStart} onTouchMove={handleTouchMove} onTouchEnd={handleTouchEnd} onTouchCancel={handleTouchEnd}>
                         <svg width="100%" height="100%" viewBox="0 0 800 520" preserveAspectRatio="none">
                           <g stroke="#334155" strokeWidth="0.5" strokeDasharray="4 4" opacity="0.5">
@@ -3888,7 +3740,6 @@ ${signalRules}
                             {activeSubChart === 'KD' && (<><line x1="0" y1="440" x2="800" y2="440" stroke="#ef4444" opacity="0.5" /><line x1="0" y1="500" x2="800" y2="500" stroke="#22c55e" opacity="0.5" /></>)}
                             {activeSubChart === 'RSI' && (<><line x1="0" y1="450" x2="800" y2="450" stroke="#ef4444" opacity="0.5" /><line x1="0" y1="490" x2="800" y2="490" stroke="#22c55e" opacity="0.5" /></>)}
                           </g>
-
                           {(() => {
                             const maxV = Math.max(...displayChartData.map(d => d.volume || 0), 1);
                             const mapVolH = (val) => ((val || 0) / maxV) * 70;
@@ -3911,7 +3762,6 @@ ${signalRules}
                               );
                             });
                           })()}
-
                           {(() => {
                             const maxMacdAbs = Math.max(...displayChartData.map(d => Math.abs(d.OSC || 0)), ...displayChartData.map(d => Math.abs(d.DIF || 0)), ...displayChartData.map(d => Math.abs(d.Signal || 0)), 0.01);
                             const mapMacdY = (val) => 470 - (val / maxMacdAbs) * 45;
@@ -3940,7 +3790,6 @@ ${signalRules}
                               </g>
                             );
                           })()}
-
                           {(() => {
                             const spacing = 800 / Math.max(displayChartData.length, 1);
                             return displayChartData.map((d, i) => {
@@ -3950,7 +3799,6 @@ ${signalRules}
                               return (<g key={`buy-${i}`}>{renderShape(config.shape, x, y, config.color, 5)}</g>);
                             });
                           })()}
-
                           {safeHoverIndex !== null && displayChartData[safeHoverIndex] && (() => {
                             const spacing = 800 / Math.max(displayChartData.length, 1); const x = spacing * 0.5 + safeHoverIndex * spacing;
                             const hCandle = displayChartData[safeHoverIndex]; const y = mapPriceY(hCandle.close ?? 0);
@@ -3958,7 +3806,6 @@ ${signalRules}
                           })()}
                         </svg>
                       </div>
-
                       <div className="w-10 border-l border-slate-700/50 pl-1 py-1 flex flex-col text-[10px] text-slate-500 font-mono relative shrink-0 bg-slate-800">
                         {displayChartData.length > 0 && (
                           <div className="absolute top-0 bottom-0 w-full flex flex-col py-0">
@@ -3975,7 +3822,6 @@ ${signalRules}
                         )}
                       </div>
                     </div>
-
                     <div className="flex flex-col gap-1.5 px-3 py-2 border-t border-slate-700/50 text-[10px] text-slate-400 bg-slate-900/50">
                       <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
                         <span className="font-semibold text-slate-300">主圖線型說明:</span>
@@ -3997,7 +3843,6 @@ ${signalRules}
                       </div>
                     </div>
                   </Card>
-
                   <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 mt-2">
                     <Card title="動態技術分析">
                       <div className="flex flex-col gap-1.5 mt-1">
@@ -4020,7 +3865,6 @@ ${signalRules}
                         <div className="bg-green-900/20 border border-green-500/30 p-2 rounded flex justify-between items-center mt-2"><span className="text-xs text-green-400 font-bold">下檔支撐 (布林下軌)</span><span className="text-lg font-mono text-white">{currentBBLower > 0 ? currentBBLower.toFixed(2) : '--'}</span></div>
                       </div>
                     </Card>
-
                     <Card title="主力出貨警示" className="items-center justify-center py-2 lg:col-span-2">
                       <div className="flex justify-around w-full px-4 mb-3 mt-1">
                         <div className="flex flex-col items-center gap-1"><span className="text-[10px] text-slate-400">主力動向</span><IndicatorDot color={extRatio > 55 ? "red" : extRatio < 45 ? "green" : "yellow"} /></div>
@@ -4029,7 +3873,6 @@ ${signalRules}
                       </div>
                       <div className="flex items-center gap-2 mt-1"><span className={`bg-slate-900/80 px-2 py-0.5 text-xs rounded border ${extRatio > 55 ? 'text-red-400 border-red-500/50' : extRatio < 45 ? 'text-green-400 border-green-500/50' : 'text-yellow-400 border-yellow-500/50'}`}>{extRatio > 55 ? "偏多" : extRatio < 45 ? "偏空" : "中性"}</span><span className="text-xs text-slate-400 truncate">依內外盤與乖離綜合判定</span></div>
                     </Card>
-
                     <Card title="短線勝率 (近10日)" className="items-center justify-center relative overflow-hidden">
                       <div className="w-24 h-12 relative mt-3">
                         <svg viewBox="0 0 100 50" className="w-full h-full overflow-visible">
@@ -4041,7 +3884,6 @@ ${signalRules}
                       </div>
                       <div className="flex justify-between w-full px-6 text-[10px] text-slate-500 mt-2"><span>低</span><span className="text-yellow-400">紅K佔比</span><span>高</span></div>
                     </Card>
-
                     <Card title="內外盤氣勢分析" className="lg:col-span-2">
                       <div className="flex flex-col gap-2 mt-2 px-2">
                         <div className="flex justify-between text-sm"><span className="text-slate-400">內盤 (賣)</span><span className="text-green-500 font-mono">{intRatio}%</span></div>
@@ -4051,7 +3893,6 @@ ${signalRules}
                       </div>
                     </Card>
                   </div>
-
                   <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 mt-2">
                     <Card title="今日 K 線型態辨識">
                       <div className="grid grid-cols-[1fr_auto_2fr] gap-x-2 gap-y-2.5 text-[11px] md:text-xs mt-2 px-2">
@@ -4062,7 +3903,6 @@ ${signalRules}
                         <span className="text-white">帶下影線</span><span className={hasLowerShadow ? "text-yellow-400" : "text-slate-500"}>{hasLowerShadow ? "成立" : "未成"}</span><span className="text-slate-400 truncate">下影線&gt;實體2倍</span>
                       </div>
                     </Card>
-
                     <Card title={`動態操作劇本與多維風控 (${currentRiskControls.profileMeta.label})`} className="lg:col-span-2">
                       <div className="flex flex-col gap-2 h-full">
                         <div className="grid grid-cols-3 gap-2 flex-1">
@@ -4091,7 +3931,6 @@ ${signalRules}
                             </div>
                           </div>
                         </div>
-
                         <div className={`px-2.5 py-1.5 rounded border text-[10px] md:text-xs flex flex-col gap-1 ${currentRiskControls.sizingInfo.regime.isYieldRocPaused ? 'bg-rose-950/50 border-rose-500/50 text-rose-200' : currentRiskControls.sizingInfo.effectiveMultiplier > 1 ? 'bg-amber-950/40 border-amber-500/40 text-amber-200' : 'bg-slate-900/60 border-slate-700 text-slate-300'}`}>
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <span className="font-semibold">
@@ -4107,7 +3946,6 @@ ${signalRules}
                             <span>S3(-{currentRiskControls.sizingInfo.adjustedTiers[2]}%): <b className="text-amber-300">{(stockPrice * (1 - currentRiskControls.sizingInfo.adjustedTiers[2] / 100)).toFixed(2)}</b></span>
                           </div>
                         </div>
-
                         <div className={`px-2.5 py-1.5 rounded border text-[10px] md:text-xs flex flex-wrap items-center justify-between gap-2 ${currentRiskControls.rightSide.status === 'CONFIRMED_BUY' ? 'bg-emerald-950/60 border-emerald-500/60 text-emerald-200' : currentRiskControls.rightSide.status === 'WAITING' ? 'bg-blue-950/50 border-blue-500/50 text-blue-200' : currentRiskControls.rightSide.status === 'ALREADY_TRIGGERED' ? 'bg-purple-950/40 border-purple-500/50 text-purple-200' : 'bg-slate-900/60 border-slate-700 text-slate-300'}`}>
                           <div>
                             <span className="font-bold mr-1.5">
@@ -4142,7 +3980,6 @@ ${signalRules}
                             </button>
                           )}
                         </div>
-
                         <div className={`px-2.5 py-1.5 rounded border text-[10px] md:text-xs flex flex-col gap-1 ${(currentRiskControls.isTrailingStopExitAll || currentRiskControls.isEmergencyExit || currentRiskControls.isAtrStopTriggered) ? 'bg-rose-950/60 border-rose-500/70 text-rose-200' : (currentRiskControls.isTrailingStopReduce50 || currentRiskControls.isTrailingStopReduce25 || currentRiskControls.isAddOnFrozen) ? 'bg-amber-950/50 border-amber-500/50 text-amber-200' : 'bg-slate-900/60 border-slate-700 text-slate-300'}`}>
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <span className="font-semibold">
@@ -4175,7 +4012,6 @@ ${signalRules}
                       </div>
                     </Card>
                   </div>
-
                   <div className="flex flex-col mt-4 relative z-10 bg-slate-800 rounded-xl border border-slate-700 shadow-lg p-4">
                     <div className="flex-none flex items-center justify-between mb-4 flex-wrap gap-2">
                       <div className="flex items-center flex-wrap gap-2">
@@ -4245,7 +4081,6 @@ ${signalRules}
                       )}
                     </div>
                   </div>
-
                   <div className="mt-4 bg-slate-800 rounded-xl border border-slate-700 shadow-lg p-4">
                     <div className="flex items-center justify-between cursor-pointer" onClick={() => setShowManualPatch(!showManualPatch)}>
                       <h4 className="text-sm font-semibold text-slate-300 flex items-center"><Edit className="w-4 h-4 mr-2 text-purple-400" /> 手動補齊 / 修正歷史 K 線 (支援開、高、低、收、量)</h4>
@@ -4288,7 +4123,6 @@ ${signalRules}
             </div>
           </div>
         )}
-
         {activeTab === 'holdings' && (
           <div className="space-y-4">
             <div className="flex justify-between items-center px-2">
@@ -4360,7 +4194,6 @@ ${signalRules}
                 );
               })}
             </div>
-
             <div className="hidden md:block bg-slate-800 rounded-xl border border-slate-700 shadow-lg"> 
               <div className="overflow-x-auto">
                 <table className="min-w-full divide-y divide-slate-700">
@@ -4436,7 +4269,6 @@ ${signalRules}
             </div>
           </div>
         )}
-
         {activeTab === 'config' && (
           <div className="max-w-2xl mx-auto bg-slate-800 p-8 rounded-xl border border-slate-700 shadow-lg mb-20">
             <h2 className="text-2xl font-bold text-white mb-6 flex items-center"><Settings className="w-6 h-6 mr-3 text-blue-500" /> 資料來源設定 </h2>
