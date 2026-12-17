@@ -579,9 +579,10 @@ const EconomicCycleDashboard = ({ macroData, advice, macroLoading, onRefresh, yi
             目前財經景氣指標儀表板
           </h3>
           <p className="text-xs text-slate-400 mt-1">
-            台股加權：{macroData?.twii?.value ? macroData.twii.value.toLocaleString() : '--'}
-            {macroData?.updatedAt ? ` ｜ 更新時間：${macroData.updatedAt}` : ''}
-          </p>
+			台股加權：{macroData?.twii?.value ? macroData.twii.value.toLocaleString() : '--'}
+					{macroData?.updatedAt ? ` ｜ 更新時間：${macroData.updatedAt}` : ''}
+					{macroData?._source ? ` ｜ 來源：${macroData._source}` : ''}
+		  </p>
         </div>
         <button
           onClick={onRefresh}
@@ -3339,11 +3340,6 @@ ${signalRules}
                   onRefresh={() => fetchMacroData(true)}
                   yieldRocPaused={yieldRocPaused}
                 />
-				<p className="text-xs text-slate-400 mt-1">
-					台股加權：{macroData?.twii?.value ? macroData.twii.value.toLocaleString() : '--'}
-					{macroData?.updatedAt ? ` ｜ 更新時間：${macroData.updatedAt}` : ''}
-					{macroData?._source ? ` ｜ 來源：${macroData._source}` : ''}
-				</p>
               );
             })()}
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
