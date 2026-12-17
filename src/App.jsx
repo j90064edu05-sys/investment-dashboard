@@ -15,14 +15,14 @@ import {
 } from 'lucide-react';
 
 /**
- * Alpha 投資戰情室 V57 (三類標的策略 × 右側確認 × 殖利率ROC × 動態利差補償 × ATR動態停損與分層鎖利版)
+ * Alpha 投資戰情室 V57.1 (三類標的策略統一版 × 右側確認 × 殖利率ROC × 動態利差補償 × ATR動態停損與分層鎖利)
  * 
  * [核心功能總覽]
  * 1. 標的策略分類：支援「市值型核心 (MARKET_CORE)」、「債券型核心 (BOND_CORE)」、「主題型衛星 (THEME_SATELLITE)」自動識別與手動覆寫。
- * 2. 右側確認狀態機：跌幅達標開啟待買標籤 ➔ 等待首次站上 MA5 或不破前低收紅 K ➔ 執行買進(豁免當日上漲禁買)並重置標籤。
+ * 2. 右側確認純 K 線偵測：近日跌幅達標 (滾動60日高點，含盤中低點) ➔ 首次出現「不破前低收紅 K」或「站上 MA5」觸發 CONFIRMED_BUY (豁免當日上漲禁買)，支援雲端 RESET_PENDING_BUY 同步重置。
  * 3. 殖利率動量變化率 (Yield Momentum ROC)：10Y 美債近 5 日急升 > +25 bps 暫緩加碼；客觀遲滯解鎖條件為近 5 日 ROC 回落至 <= +10 bps 或轉負（斜率走平）。
  * 4. 動態利差補償濾網：熊陡情境間距擴大至 1.2x；牛陡情境債券直接提高加碼權重(+25%)，股票類須額外通過「就業濾網(失業率<4.5%且未觸發薩姆規則) 或 波動濾網(VIX自近20日高點回落>=10%)」。
- * 5. 主題型衛星專屬：20 日 ATR 動態波幅通道停損 (2.5 × ATR20) ＋ 三層動態鎖利 (第一層 +20% 啟動回撤 max(8%, 2×ATR%) 減碼 25%、第二層 +35% 啟動回撤 12% 減碼 50%、第三層回撤 18% 全數出清)。
+ * 5. 主題型衛星專屬：20 日 ATR 動態波幅通道停損 (常態 2.5× / 高利率 2.0× ATR20) ＋ 三層動態鎖利 (第一層 +20% 啟動回撤 max(8%, 2×ATR%) 減碼 25%、第二層 +35% 啟動回撤 12% 減碼 50%、第三層回撤 18% 全數出清)；舊版 THEMATIC_SATELLITE 鍵值自動相容正規化。
  * 6. AI 模型備援 (gemini-4-neon / gemini-3.8-flash / gemini-3.5-flash-lite)、完整 OHLCV 手動修正 K 線、MA5/20/60/120/240 均線、景氣儀表板決策連動與雲端 GAS 雙向同步。
  */
 
@@ -200,9 +200,18 @@ const getDefaultStrategyProfile = (symbol = '', name = '', category = '', type =
   return 'MARKET_CORE';
 };
 
+const normalizeStrategyProfile = (rawProfile) => {
+  const clean = String(rawProfile || '').trim().toUpperCase();
+  if (clean === 'THEMATIC_SATELLITE' || clean === 'THEME_SATELLITE') return 'THEME_SATELLITE';
+  if (clean === 'BOND_CORE') return 'BOND_CORE';
+  if (clean === 'MARKET_CORE') return 'MARKET_CORE';
+  return '';
+};
+
 const resolveStrategyProfile = (symbol = '', name = '', category = '', settings = {}) => {
-  if (settings?.profile && STRATEGY_PROFILES[settings.profile]) {
-    return settings.profile;
+  const normalized = normalizeStrategyProfile(settings?.profile);
+  if (normalized && STRATEGY_PROFILES[normalized]) {
+    return normalized;
   }
   return getDefaultStrategyProfile(symbol, name, category, settings?.type || 'CORE');
 };
@@ -341,10 +350,14 @@ const evaluateRightSideConfirmation = ({ chartData = [], s1ThresholdPct = 5, per
   if (!Array.isArray(chartData) || chartData.length < 2) {
     return {
       status: 'IDLE', pendingBuy: false, triggerDate: null, triggerPrice: null,
-      triggerDrawdownPct: 0, confirmReasons: [], referencePeakPrice: 0,
-      currentDrawdownPct: 0, s1ThresholdPct, shouldAutoResetAfterBuy: false
+      triggerDrawdownPct: 0, firstConfirmDate: null, confirmReasons: [],
+      referencePeakPrice: 0, recentLowPrice: 0, currentDrawdownPct: 0,
+      s1ThresholdPct, shouldAutoResetAfterBuy: false
     };
   }
+
+  const manualResetDate = persistedState?.lastResetDate || null;
+  const effectiveResetDate = [latestBuyDate, manualResetDate].filter(Boolean).sort().pop() || null;
 
   const recent60 = chartData.slice(-60);
   const referencePeakPrice = Math.max(...recent60.map(d => d.high || d.close || 0), 0);
@@ -352,99 +365,100 @@ const evaluateRightSideConfirmation = ({ chartData = [], s1ThresholdPct = 5, per
   const latestClose = latestBar.close ?? 0;
   const currentDrawdownPct = referencePeakPrice > 0 ? ((latestClose - referencePeakPrice) / referencePeakPrice) * 100 : 0;
 
-  const windowLen = Math.min(30, chartData.length);
-  const startIdx = chartData.length - windowLen;
-  let simPending = false;
-  let simTriggerDate = null;
-  let simTriggerPrice = null;
-  let simTriggerDD = 0;
-  let simStatus = 'IDLE';
-  let simConfirmReasons = [];
-  let runningPeak = 0;
+  const lookback = Math.min(20, chartData.length - 1);
+  const startIdx = Math.max(1, chartData.length - lookback);
 
-  for (let p = Math.max(0, startIdx - 30); p < startIdx; p++) {
-    const ph = chartData[p].high || chartData[p].close || 0;
-    if (ph > runningPeak) runningPeak = ph;
-  }
+  let waveActive = false;
+  let triggerDate = null;
+  let triggerDrawdownPct = 0;
+  let lowestLowInWave = Infinity;
+  let firstConfirmDate = null;
+  let confirmReasons = [];
 
   for (let i = startIdx; i < chartData.length; i++) {
     const bar = chartData[i];
-    const prevBar = i > 0 ? chartData[i - 1] : null;
+    const prevBar = chartData[i - 1];
     const barDate = bar.date || '';
     const barClose = bar.close ?? 0;
     const barOpen = bar.open ?? barClose;
-    const barHigh = bar.high ?? barClose;
     const barLow = bar.low ?? barClose;
+    const prevLow = prevBar.low ?? prevBar.close ?? 0;
 
-    if (barHigh > runningPeak) runningPeak = barHigh;
-    const ddFromPeak = runningPeak > 0 ? ((barClose - runningPeak) / runningPeak) * 100 : 0;
-
-    if (latestBuyDate && barDate && barDate <= latestBuyDate) {
-      simPending = false; simTriggerDate = null; simTriggerPrice = null;
-      simTriggerDD = 0; simStatus = 'IDLE'; simConfirmReasons = [];
+    if (effectiveResetDate && barDate && barDate <= effectiveResetDate) {
+      waveActive = false; triggerDate = null; triggerDrawdownPct = 0;
+      lowestLowInWave = Infinity; firstConfirmDate = null; confirmReasons = [];
       continue;
     }
 
+    const peakStart = Math.max(0, i - 59);
+    let rollingPeak = 0;
+    for (let p = peakStart; p <= i; p++) {
+      const ph = chartData[p].high || chartData[p].close || 0;
+      if (ph > rollingPeak) rollingPeak = ph;
+    }
+
+    const ddClose = rollingPeak > 0 ? ((barClose - rollingPeak) / rollingPeak) * 100 : 0;
+    const ddLow = rollingPeak > 0 ? ((barLow - rollingPeak) / rollingPeak) * 100 : 0;
+    const deepestDd = Math.min(ddClose, ddLow);
+
     const condMA5 = bar.MA5 != null && bar.MA5 > 0 && barClose >= bar.MA5;
-    const condNoNewLowRedK = prevBar != null && barLow >= (prevBar.low ?? prevBar.close ?? 0) && barClose > barOpen;
+    const condNoNewLowRedK = barLow >= prevLow && barClose > barOpen;
     const reasons = [];
     if (condMA5) reasons.push(`站上MA5(${bar.MA5.toFixed(2)})`);
-    if (condNoNewLowRedK) reasons.push(`不破前低(${(prevBar.low ?? prevBar.close ?? 0).toFixed(2)})收紅K`);
+    if (condNoNewLowRedK) reasons.push(`不破前低(${prevLow.toFixed(2)})收紅K`);
 
-    if (!simPending) {
-      if (ddFromPeak <= -s1ThresholdPct) {
-        simPending = true; simTriggerDate = barDate; simTriggerPrice = barClose;
-        simTriggerDD = ddFromPeak; simStatus = 'PENDING_WAIT'; simConfirmReasons = [];
+    if (!waveActive) {
+      if (deepestDd <= -s1ThresholdPct) {
+        waveActive = true;
+        triggerDate = barDate;
+        triggerDrawdownPct = deepestDd;
+        lowestLowInWave = barLow;
+        firstConfirmDate = null;
+        confirmReasons = [];
+        if (condMA5 && condNoNewLowRedK) {
+          firstConfirmDate = barDate;
+          confirmReasons = reasons;
+        }
       }
     } else {
-      if (reasons.length > 0) {
-        if (i === chartData.length - 1) {
-          simStatus = 'CONFIRMED_BUY';
-          simConfirmReasons = reasons;
-        } else {
-          simPending = false; simTriggerDate = null; simTriggerPrice = null;
-          simTriggerDD = 0; simStatus = 'IDLE'; simConfirmReasons = [];
+      if (barLow < lowestLowInWave) {
+        lowestLowInWave = barLow;
+        triggerDrawdownPct = Math.min(triggerDrawdownPct, deepestDd);
+        if (firstConfirmDate) {
+          firstConfirmDate = null;
+          confirmReasons = [];
         }
-      } else {
-        simStatus = 'PENDING_WAIT';
+      } else if (!firstConfirmDate && (condMA5 || condNoNewLowRedK)) {
+        firstConfirmDate = barDate;
+        confirmReasons = reasons;
+      } else if (firstConfirmDate && ddClose > -s1ThresholdPct * 0.3) {
+        waveActive = false; triggerDate = null; triggerDrawdownPct = 0;
+        lowestLowInWave = Infinity; firstConfirmDate = null; confirmReasons = [];
       }
     }
   }
 
-  const persistedActive = persistedState?.pendingBuy === true && (!latestBuyDate || !persistedState.triggerDate || persistedState.triggerDate > latestBuyDate);
-  const latestPrev = chartData.length >= 2 ? chartData[chartData.length - 2] : null;
-  const todayMA5 = latestBar.MA5 != null && latestBar.MA5 > 0 && latestClose >= latestBar.MA5;
-  const todayNoNewLowRed = latestPrev != null && (latestBar.low ?? latestClose) >= (latestPrev.low ?? latestPrev.close ?? 0) && latestClose > (latestBar.open ?? latestClose);
-  const todayReasons = [];
-  if (todayMA5) todayReasons.push(`站上MA5(${latestBar.MA5.toFixed(2)})`);
-  if (todayNoNewLowRed) todayReasons.push(`不破前低(${(latestPrev.low ?? latestPrev.close ?? 0).toFixed(2)})收紅K`);
-
-  if (persistedActive && simStatus === 'IDLE') {
-    if (todayReasons.length > 0) {
-      return {
-        status: 'CONFIRMED_BUY', pendingBuy: true,
-        triggerDate: persistedState.triggerDate || latestBar.date,
-        triggerPrice: persistedState.triggerPrice || latestClose,
-        triggerDrawdownPct: persistedState.triggerDrawdownPct ?? currentDrawdownPct,
-        confirmReasons: todayReasons, referencePeakPrice, currentDrawdownPct,
-        s1ThresholdPct, shouldAutoResetAfterBuy: true
-      };
-    }
-    return {
-      status: 'PENDING_WAIT', pendingBuy: true,
-      triggerDate: persistedState.triggerDate || latestBar.date,
-      triggerPrice: persistedState.triggerPrice || latestClose,
-      triggerDrawdownPct: persistedState.triggerDrawdownPct ?? currentDrawdownPct,
-      confirmReasons: [], referencePeakPrice, currentDrawdownPct,
-      s1ThresholdPct, shouldAutoResetAfterBuy: false
-    };
+  let status = 'IDLE';
+  if (waveActive) {
+    if (firstConfirmDate === latestBar.date) status = 'CONFIRMED_BUY';
+    else if (firstConfirmDate && firstConfirmDate < latestBar.date) status = 'ALREADY_TRIGGERED';
+    else status = 'WAITING';
   }
 
+  const recentLowPrice = lowestLowInWave < Infinity ? lowestLowInWave : 0;
   return {
-    status: simStatus, pendingBuy: simPending, triggerDate: simTriggerDate,
-    triggerPrice: simTriggerPrice, triggerDrawdownPct: simTriggerDD,
-    confirmReasons: simConfirmReasons, referencePeakPrice, currentDrawdownPct,
-    s1ThresholdPct, shouldAutoResetAfterBuy: simStatus === 'CONFIRMED_BUY'
+    status,
+    pendingBuy: status === 'WAITING' || status === 'CONFIRMED_BUY',
+    triggerDate,
+    triggerPrice: recentLowPrice || latestClose,
+    triggerDrawdownPct,
+    firstConfirmDate,
+    confirmReasons,
+    referencePeakPrice,
+    recentLowPrice,
+    currentDrawdownPct,
+    s1ThresholdPct,
+    shouldAutoResetAfterBuy: status === 'CONFIRMED_BUY'
   };
 };
 
@@ -454,7 +468,7 @@ const evaluatePositionRiskControls = ({
   isCore = true, profileId = null, macroData = null,
   prevYieldRocPaused = false, persistedRightSideState = null
 }) => {
-  const effectiveProfileId = profileId || (isCore ? 'MARKET_CORE' : 'THEME_SATELLITE');
+  const effectiveProfileId = normalizeStrategyProfile(profileId) || (isCore ? 'MARKET_CORE' : 'THEME_SATELLITE');
   const profileMeta = STRATEGY_PROFILES[effectiveProfileId] || STRATEGY_PROFILES.MARKET_CORE;
   const effectiveIsCore = profileMeta.type === 'CORE';
   const isThemeSatellite = effectiveProfileId === 'THEME_SATELLITE';
@@ -491,7 +505,7 @@ const evaluatePositionRiskControls = ({
     ? atr20
     : (chartData.length > 0 ? chartData[chartData.length - 1].ATR20 : null);
   const atr20Pct = (latestAtr != null && latestAtr > 0 && currentPrice > 0) ? (latestAtr / currentPrice) * 100 : null;
-  const atrStopMultiplier = 2.5;
+  const atrStopMultiplier = isHighRateEnv ? 2.0 : 2.5;
   const atrEntryStopPrice = (avgCost > 0 && latestAtr != null && latestAtr > 0) ? Math.max(0, avgCost - atrStopMultiplier * latestAtr) : null;
   const atrChannelStopPrice = (wavePeakPrice > 0 && latestAtr != null && latestAtr > 0) ? Math.max(0, wavePeakPrice - atrStopMultiplier * latestAtr) : null;
 
@@ -540,6 +554,8 @@ const EconomicCycleDashboard = ({ macroData, advice, macroLoading, onRefresh, yi
   const regime = evaluateMacroRegimeFilters(macroData, yieldRocPaused);
   const us10YVal = macroData?.us10Y?.value != null ? Number(macroData.us10Y.value) : null;
   const isHighRateEnv = us10YVal !== null && us10YVal > 4.5;
+  const effectiveMultiplier = Math.max(volFilter.multiplier, regime.spreadSpacingMultiplier);
+  const effectiveTiers = [5, 10, 15].map(t => Number((t * effectiveMultiplier).toFixed(1)));
 
   const pillColorMap = {
     red: 'bg-red-950/90 border-red-500/80 text-red-200 shadow-[0_0_16px_rgba(239,68,68,0.45)]',
@@ -712,10 +728,10 @@ const EconomicCycleDashboard = ({ macroData, advice, macroLoading, onRefresh, yi
             </div>
           </div>
 
-          <div className={`rounded-xl px-3.5 sm:px-4 py-2.5 border flex flex-col sm:flex-row items-center justify-between gap-2 text-xs sm:text-sm ${volFilter.isHighVol ? 'bg-red-950/50 border-red-500/60 text-red-200 shadow-[0_0_14px_rgba(239,68,68,0.2)]' : 'bg-slate-900/70 border-slate-700/80 text-slate-300'}`}>
+          <div className={`rounded-xl px-3.5 sm:px-4 py-2.5 border flex flex-col sm:flex-row items-center justify-between gap-2 text-xs sm:text-sm ${effectiveMultiplier > 1 ? 'bg-red-950/50 border-red-500/60 text-red-200 shadow-[0_0_14px_rgba(239,68,68,0.2)]' : 'bg-slate-900/70 border-slate-700/80 text-slate-300'}`}>
             <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 font-semibold text-center sm:text-left">
-              <span className={`px-2 py-0.5 rounded text-[11px] font-bold ${volFilter.isHighVol ? 'bg-red-500/30 text-red-200 border border-red-400/50 animate-pulse' : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'}`}>
-                {volFilter.isHighVol ? '高波動濾網已啟動 (1.5x)' : '波動度正常 (1.0x)'}
+              <span className={`px-2 py-0.5 rounded text-[11px] font-bold ${volFilter.isHighVol ? 'bg-red-500/30 text-red-200 border border-red-400/50 animate-pulse' : effectiveMultiplier > 1 ? 'bg-amber-500/30 text-amber-200 border border-amber-400/50' : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'}`}>
+                {volFilter.isHighVol ? '高波動濾網已啟動 (1.5x)' : effectiveMultiplier > 1 ? `熊陡利差補償 (${effectiveMultiplier.toFixed(1)}x)` : '波動與利差正常 (1.0x)'}
               </span>
               <span>
                 動態波動度濾網 (門檻 VIX 25)：目前 VIX {volFilter.vixVal !== null ? volFilter.vixVal.toFixed(2) : '--'}
@@ -723,10 +739,10 @@ const EconomicCycleDashboard = ({ macroData, advice, macroLoading, onRefresh, yi
             </div>
             <div className="font-mono text-xs text-slate-200 text-center sm:text-right">
               金字塔加碼間距：
-              <span className={volFilter.isHighVol ? 'text-amber-300 font-bold ml-1' : 'text-cyan-300 font-bold ml-1'}>
-                S1 -{volFilter.adjustedTiers[0]}% / S2 -{volFilter.adjustedTiers[1]}% / S3 -{volFilter.adjustedTiers[2]}%
+              <span className={effectiveMultiplier > 1 ? 'text-amber-300 font-bold ml-1' : 'text-cyan-300 font-bold ml-1'}>
+                S1 -{effectiveTiers[0]}% / S2 -{effectiveTiers[1]}% / S3 -{effectiveTiers[2]}%
               </span>
-              {volFilter.isHighVol && <span className="text-red-300 ml-1.5">(防恐慌過早打滿)</span>}
+              {effectiveMultiplier > 1 && <span className="text-red-300 ml-1.5">(綜合 {effectiveMultiplier.toFixed(1)}x 防過早打滿)</span>}
             </div>
           </div>
 
@@ -1810,16 +1826,32 @@ const App = () => {
               setInvestmentSettings(prev => {
                 const updated = { ...prev };
                 Object.keys(json.settings).forEach(sym => {
-                  updated[sym] = { ...(updated[sym] || { type: 'CORE', isDCA: false, addon: 'PYRAMID', addon2: 'NONE' }), ...json.settings[sym] };
+                  const incoming = { ...json.settings[sym] };
+                  const normProf = normalizeStrategyProfile(incoming.profile);
+                  if (normProf) {
+                    incoming.profile = normProf;
+                    incoming.type = STRATEGY_PROFILES[normProf].type;
+                  }
+                  updated[sym] = { ...(updated[sym] || { type: 'CORE', isDCA: false, addon: 'PYRAMID', addon2: 'NONE' }), ...incoming };
                 });
                 localStorage.setItem('investment_settings', JSON.stringify(updated));
                 setAssetClassifications(prevClass => {
                   const newClass = { ...prevClass };
-                  Object.keys(json.settings).forEach(sym => { newClass[sym] = json.settings[sym].type || 'CORE'; });
+                  Object.keys(updated).forEach(sym => { newClass[sym] = updated[sym].type || 'CORE'; });
                   localStorage.setItem('investment_asset_classifications', JSON.stringify(newClass));
                   return newClass;
                 });
                 return updated;
+              });
+            }
+            if (json.rightSideResets && typeof json.rightSideResets === 'object') {
+              setRightSideStates(prev => {
+                const next = { ...prev };
+                Object.keys(json.rightSideResets).forEach(sym => {
+                  next[sym] = { ...(next[sym] || {}), pendingBuy: false, lastResetDate: json.rightSideResets[sym] };
+                });
+                try { localStorage.setItem('alpha_right_side_states', JSON.stringify(next)); } catch (e) {}
+                return next;
               });
             }
             if (Array.isArray(json.rows)) {
@@ -1911,6 +1943,9 @@ const App = () => {
             const json = await res.json();
             if (json && json.status === 'success' && json.macro) {
               gasResult = json.macro;
+              if (gasResult.isYieldRocPaused !== undefined) {
+                persistYieldRocState(Boolean(gasResult.isYieldRocPaused));
+              }
               if (gasResult.fedRate && gasResult.usCpiYoY && gasResult.usUnrate && gasResult.spread10Y2Y && hasExtendedMetrics(gasResult)) {
                 setMacroData(gasResult);
                 localStorage.setItem('alpha_macro_data_cache', JSON.stringify({ cacheDate: today, data: gasResult }));
@@ -2029,17 +2064,30 @@ const App = () => {
           const prev = meta.chartPreviousClose ?? meta.previousClose ?? price;
           const changePct = prev > 0 ? ((price - prev) / prev) * 100 : 0;
 
-          const closes = (result?.indicators?.quote?.[0]?.close || []).filter(v => v != null && !isNaN(v));
-          const highs = (result?.indicators?.quote?.[0]?.high || []).filter(v => v != null && !isNaN(v));
+          const timestamps = result?.timestamp || [];
+          const quote = result?.indicators?.quote?.[0] || {};
+          const byDate = {};
+          for (let i = 0; i < timestamps.length; i++) {
+            const c = quote.close?.[i];
+            if (c == null || isNaN(c)) continue;
+            const dStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei' }).format(new Date(timestamps[i] * 1000));
+            const h = quote.high?.[i] != null ? quote.high[i] : c;
+            byDate[dStr] = { date: dStr, close: c, high: h };
+          }
+          if (meta.regularMarketTime) {
+            const rtDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei' }).format(new Date(meta.regularMarketTime * 1000));
+            byDate[rtDate] = { date: rtDate, close: price, high: Math.max(byDate[rtDate]?.high || price, price) };
+          }
+          const series = Object.keys(byDate).sort().map(k => byDate[k]);
 
           if (mode === 'tnx') {
-            const prev5 = closes.length >= 6 ? closes[closes.length - 6] : (closes.length >= 2 ? closes[0] : price);
+            const prev5 = series.length >= 6 ? series[series.length - 6].close : (series.length >= 2 ? series[0].close : price);
             const roc5dBps = parseFloat(((price - prev5) * 100).toFixed(1));
             return { value: parseFloat(price.toFixed(2)), changePct: parseFloat(changePct.toFixed(2)), prev5dValue: parseFloat(prev5.toFixed(2)), roc5dBps };
           }
           if (mode === 'vix') {
-            const recentHighs = highs.slice(-20);
-            const peak20d = recentHighs.length > 0 ? Math.max(...recentHighs, price) : Math.max(...closes.slice(-20), price);
+            const recent20 = series.slice(-20);
+            const peak20d = recent20.length > 0 ? Math.max(...recent20.map(d => d.high || d.close), price) : price;
             const retreatPct = peak20d > 0 ? parseFloat((((price - peak20d) / peak20d) * 100).toFixed(2)) : 0;
             return { value: parseFloat(price.toFixed(2)), changePct: parseFloat(changePct.toFixed(2)), peak20d: parseFloat(peak20d.toFixed(2)), retreatPct };
           }
@@ -2102,7 +2150,7 @@ const App = () => {
     } finally {
       setMacroLoading(false);
     }
-  }, [gasWebAppUrl]);
+  }, [gasWebAppUrl, persistYieldRocState]);
 
   const processData = (data, pricesMap, extraMap = {}) => {
     const currentUsdRate = pricesMap['TWD=X'] || 30; 
@@ -2469,7 +2517,7 @@ ${macroContextStr}
 
       const { volFilter, regime, effectiveMultiplier, adjustedTiers, sizingWeight, sizingReason } = sizingInfo;
       const isRightSideConfirmedBuy = rightSide.status === 'CONFIRMED_BUY';
-      const isRightSideWaiting = rightSide.status === 'PENDING_WAIT';
+      const isRightSideWaiting = rightSide.status === 'WAITING';
 
       const trailingStatusText = isTrailingStopArmed
         ? `高層已啟動(曾賺+${peakRoiPct.toFixed(2)}%>=35%｜50%減碼價=${formatPrice(trailingReducePrice)} / 全出清價=${formatPrice(trailingExitAllPrice)}｜目前回撤${waveDrawdownPct.toFixed(2)}%)`
@@ -2478,14 +2526,14 @@ ${macroContextStr}
           : `未啟動(波段最高獲利=${peakRoiPct !== null ? (peakRoiPct >= 0 ? '+' : '') + peakRoiPct.toFixed(2) + '%' : '無'}｜${isThemeSatellite ? '+20%啟動第一層' : '+35%啟動'})`;
 
       const atrContextText = isThemeSatellite
-        ? `\n- 主題型衛星 20日 ATR 動態波幅通道停損：ATR(20)=${atr20 != null ? formatPrice(atr20) : '無'} (${atr20Pct != null ? atr20Pct.toFixed(2) + '%' : '--'})｜成本停損價(avgCost - 2.5×ATR20)=${atrEntryStopPrice != null ? formatPrice(atrEntryStopPrice) : '無'}｜波段通道參考(wavePeak - 2.5×ATR20)=${atrChannelStopPrice != null ? formatPrice(atrChannelStopPrice) : '無'}。`
+        ? `\n- 主題型衛星 20日 ATR 動態波幅通道停損：ATR(20)=${atr20 != null ? formatPrice(atr20) : '無'} (${atr20Pct != null ? atr20Pct.toFixed(2) + '%' : '--'})｜成本停損價(avgCost - ${rc.atrStopMultiplier}×ATR20)=${atrEntryStopPrice != null ? formatPrice(atrEntryStopPrice) : '無'}｜波段通道參考(wavePeak - ${rc.atrStopMultiplier}×ATR20)=${atrChannelStopPrice != null ? formatPrice(atrChannelStopPrice) : '無'}。`
         : '';
 
       const holdingContext = `持倉現況：標的策略類型=${profileMeta.label}、平均成本=${avgCost > 0 ? formatPrice(avgCost) : '無'}、未實現報酬率=${unrealizedRoiPct !== null ? (unrealizedRoiPct >= 0 ? '+' : '') + unrealizedRoiPct.toFixed(2) + '%' : '無'}、波段最高價=${wavePeakPrice > 0 ? formatPrice(wavePeakPrice) : '無'}(距高點回撤${waveDrawdownPct.toFixed(2)}%)、近60日高點=${recentPeak60d > 0 ? formatPrice(recentPeak60d) : '無'}(回落${drawdown60dPct.toFixed(2)}%)、月線乖離=${bias20Pct !== null ? (bias20Pct >= 0 ? '+' : '') + bias20Pct.toFixed(2) + '%' : '無'}、季線狀態=${belowMA60 ? '已跌破MA60' : '站穩MA60之上'}。${atrContextText}\n階梯式移動鎖利狀態：${trailingStatusText}。`;
 
-      const rightSideRulePrompt = `【右側確認狀態機 (全標的適用)】：
-- 流程：跌幅達標(-${adjustedTiers[0]}%) ➔ 開啟待買狀態 ➔ 等待首次站上 MA5 或不破前低收紅 K ➔ 執行買進(豁免當日上漲禁買)並重置標籤。
-- 目前狀態：${rightSide.status === 'CONFIRMED_BUY' ? `✅ 已確認買進！(觸發日=${rightSide.triggerDate}、確認訊號=${rightSide.confirmReasons.join(' + ')}，買進後重置標籤)` : rightSide.status === 'PENDING_WAIT' ? `⏳ 待買狀態開啟中 (自 ${rightSide.triggerDate} 跌達 ${rightSide.triggerDrawdownPct.toFixed(2)}% 後持續觀察，今日尚未站上 MA5 且未出現不破前低收紅 K，嚴禁提前左側接刀)` : `一般觀察中 (距近60日高點回撤 ${rightSide.currentDrawdownPct.toFixed(2)}%，尚未觸及 S1 -${adjustedTiers[0]}%)`}。`;
+      const rightSideRulePrompt = `【右側確認 (全標的適用)】：
+- 規則：近日跌幅達標(-${adjustedTiers[0]}%)後，首次出現「單日不破前低且收紅 K」或「站上 MA5」。
+- 目前狀態：${rightSide.status === 'CONFIRMED_BUY' ? `✅ 今日首次觸發右側確認買進！(波段觸發日=${rightSide.triggerDate}、確認訊號=${rightSide.confirmReasons.join(' + ')})` : rightSide.status === 'WAITING' ? `⏳ 近日跌幅已達標(${rightSide.triggerDate}，回撤${rightSide.triggerDrawdownPct.toFixed(2)}%)，尚未出現首次不破底收紅 K 或站上 MA5，嚴禁提前左側接刀` : rightSide.status === 'ALREADY_TRIGGERED' ? `ℹ️ 本波首次右側訊號已於 ${rightSide.firstConfirmDate} 出現過，今日非首次訊號，避免重複追價` : `一般觀察中 (距近60日高點回撤 ${rightSide.currentDrawdownPct.toFixed(2)}%，未達 S1 -${adjustedTiers[0]}%)`}。`;
 
       const yieldRocPrompt = `【殖利率動量變化率 (Yield Momentum ROC)】：
 - 規則：10Y 美債近 5 日急升 > +25 bps 時鎖定「暫緩加碼」；客觀「斜率走平」解鎖條件為近 5 日 ROC 回落至 <= +10 bps 或轉負。
@@ -2502,7 +2550,7 @@ ${macroContextStr}
 
       const trailingRuleText = isThemeSatellite
         ? `【主題型衛星三層動態鎖利與 ATR 停損】：
-- ATR 動態波幅通道停損：20日 ATR 倍數 (2.5×ATR20)，未達鎖利層前跌破成本停損價(${atrEntryStopPrice != null ? formatPrice(atrEntryStopPrice) : '--'})強制 SELL_ALL。
+- ATR 動態波幅通道停損：20日 ATR 倍數 (${rc.atrStopMultiplier}×ATR20｜${isHighRateEnv ? '高利率縮窄' : '常態'})，未達鎖利層前跌破成本停損價(${atrEntryStopPrice != null ? formatPrice(atrEntryStopPrice) : '--'})強制 SELL_ALL。
 - 第一層鎖利 (+20% 啟動)：波段曾獲利 >= +20% 時，高 Beta 衛星回撤達 max(8%, 2×ATR%) = ${tier1DrawdownThreshold.toFixed(2)}% (${formatPrice(trailingTier1ReducePrice)}) 強制減碼 25% (REDUCE)。
 - 第二層鎖利 (+35% 啟動)：回撤達 12% (${formatPrice(trailingReducePrice)}) 強制減碼 50% (REDUCE)。
 - 第三層鎖利 (+35% 啟動)：回撤達 18% (${formatPrice(trailingExitAllPrice)}) 強制全數出清 (SELL_ALL)。
@@ -2676,7 +2724,7 @@ ${signalRules}
             majoritySignal = 'SELL_ALL';
         } else if (isAtrStopTriggered) {
             finalResult.signal = 'SELL_ALL';
-            finalResult.summary = `【ATR動態波幅通道停損】主題衛星跌破 20日 ATR 通道停損價(${formatPrice(atrEntryStopPrice || atrChannelStopPrice)}｜2.5×ATR20)，強制建議全數出清！ ` + finalResult.summary;
+            finalResult.summary = `【ATR動態波幅通道停損】主題衛星跌破 20日 ATR 通道停損價(${formatPrice(atrEntryStopPrice || atrChannelStopPrice)}｜${rc.atrStopMultiplier}×ATR20)，強制建議全數出清！ ` + finalResult.summary;
             majoritySignal = 'SELL_ALL';
         } else if (isTrailingStopReduce50) {
             finalResult.signal = 'REDUCE';
@@ -2751,7 +2799,7 @@ ${signalRules}
         }
 
         if (isRightSideConfirmedBuy && finalResult.signal.includes('ADD')) {
-          finalResult.summary = `【右側確認買進(${rightSide.confirmReasons.join('/')})｜權重${sizingWeight.toFixed(2)}x｜執行後重置待買標籤】` + finalResult.summary;
+          finalResult.summary = `【右側確認首次買進(${rightSide.confirmReasons.join('/')})｜權重${sizingWeight.toFixed(2)}x】` + finalResult.summary;
           persistRightSideState(symbol, { pendingBuy: false, lastConfirmedDate: dataDate });
         } else if (rightSide.pendingBuy && isRightSideWaiting) {
           persistRightSideState(symbol, {
@@ -3043,14 +3091,18 @@ ${signalRules}
       isDCA: false, addon: 'PYRAMID', addon2: 'NONE', autoAnalyze: true
     };
     let nextEntry = { ...currentSettings, [key]: value };
-    if (key === 'profile' && STRATEGY_PROFILES[value]) {
-      const nextType = STRATEGY_PROFILES[value].type;
-      nextEntry.type = nextType;
-      const newClassifications = { ...assetClassifications, [symbol]: nextType };
-      setAssetClassifications(newClassifications);
-      localStorage.setItem('investment_asset_classifications', JSON.stringify(newClassifications));
-      setToast(`${symbol} 策略類型已設為：${STRATEGY_PROFILES[value].label}`);
-      syncProfileSettingToSheet(symbol, value, nextType);
+    if (key === 'profile') {
+      const normProf = normalizeStrategyProfile(value);
+      if (normProf && STRATEGY_PROFILES[normProf]) {
+        const nextType = STRATEGY_PROFILES[normProf].type;
+        nextEntry.profile = normProf;
+        nextEntry.type = nextType;
+        const newClassifications = { ...assetClassifications, [symbol]: nextType };
+        setAssetClassifications(newClassifications);
+        localStorage.setItem('investment_asset_classifications', JSON.stringify(newClassifications));
+        setToast(`${symbol} 策略類型已設為：${STRATEGY_PROFILES[normProf].label}`);
+        syncProfileSettingToSheet(symbol, normProf, nextType);
+      }
     } else if (key === 'type') {
       const mappedProfile = getDefaultStrategyProfile(symbol, holding?.['名稱'], holding?.['類別'], value);
       nextEntry.profile = mappedProfile;
@@ -3134,8 +3186,28 @@ ${signalRules}
     if (savedWebAuto !== null) setEnableWebAutoAnalysis(savedWebAuto === 'true');
 
     let initialSettings = {};
-    if (savedSettings) { initialSettings = JSON.parse(savedSettings); Object.keys(initialSettings).forEach(key => { if(!initialSettings[key].addon2) initialSettings[key].addon2 = 'NONE'; if(initialSettings[key].autoAnalyze === undefined) initialSettings[key].autoAnalyze = true; });
-    } else if (savedClassifications) { const oldClass = JSON.parse(savedClassifications); Object.keys(oldClass).forEach(key => { initialSettings[key] = { type: oldClass[key], isDCA: false, addon: 'PYRAMID', addon2: 'NONE', autoAnalyze: true }; }); }
+    let settingsMigrated = false;
+    if (savedSettings) {
+      initialSettings = JSON.parse(savedSettings);
+      Object.keys(initialSettings).forEach(key => {
+        if (!initialSettings[key].addon2) initialSettings[key].addon2 = 'NONE';
+        if (initialSettings[key].autoAnalyze === undefined) initialSettings[key].autoAnalyze = true;
+        if (initialSettings[key].profile) {
+          const normProf = normalizeStrategyProfile(initialSettings[key].profile);
+          if (normProf && normProf !== initialSettings[key].profile) {
+            initialSettings[key].profile = normProf;
+            initialSettings[key].type = STRATEGY_PROFILES[normProf].type;
+            settingsMigrated = true;
+          }
+        }
+      });
+      if (settingsMigrated) localStorage.setItem('investment_settings', JSON.stringify(initialSettings));
+    } else if (savedClassifications) {
+      const oldClass = JSON.parse(savedClassifications);
+      Object.keys(oldClass).forEach(key => {
+        initialSettings[key] = { type: oldClass[key], isDCA: false, addon: 'PYRAMID', addon2: 'NONE', autoAnalyze: true };
+      });
+    }
     setInvestmentSettings(initialSettings);
     const flatClass = {}; Object.keys(initialSettings).forEach(key => { flatClass[key] = initialSettings[key].type; }); setAssetClassifications(flatClass);
 
@@ -3255,7 +3327,7 @@ ${signalRules}
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex items-center justify-between h-16">
           <div className="flex items-center">
             <div className="bg-blue-600 p-2 rounded-lg"><TrendingUp className="h-6 w-6 text-white" /></div>
-            <span className="ml-3 text-xl font-bold tracking-wider">Alpha 投資戰情室 <span className="text-xs font-mono text-blue-400 bg-blue-950/60 px-2 py-0.5 rounded border border-blue-500/30 ml-1">V57</span></span>
+            <span className="ml-3 text-xl font-bold tracking-wider">Alpha 投資戰情室 <span className="text-xs font-mono text-blue-400 bg-blue-950/60 px-2 py-0.5 rounded border border-blue-500/30 ml-1">V57.1</span></span>
             {usdRate !== 1 && <span className="ml-4 text-xs bg-slate-700 px-2 py-1 rounded text-slate-300 flex items-center"><Globe className="w-3 h-3 mr-1"/> USD/TWD: {usdRate.toFixed(2)}</span>}
           </div>
           <div className="flex space-x-4">{['overview', 'history', 'chat', 'holdings', 'config'].map(tab => (<button key={tab} onClick={() => setActiveTab(tab)} className={`px-3 py-2 rounded-md text-sm font-medium transition-colors ${activeTab === tab ? 'bg-slate-900 text-blue-400' : 'text-slate-300 hover:bg-slate-700'}`}>{tab === 'overview' ? '資產總覽' : tab === 'history' ? '歷史走勢' : tab === 'chat' ? 'AI 助理' : tab === 'holdings' ? '持股明細' : '設定'}</button>))}</div>
@@ -3694,29 +3766,37 @@ ${signalRules}
                           </div>
                         </div>
 
-                        <div className={`px-2.5 py-1.5 rounded border text-[10px] md:text-xs flex flex-wrap items-center justify-between gap-2 ${currentRiskControls.rightSide.status === 'CONFIRMED_BUY' ? 'bg-emerald-950/60 border-emerald-500/60 text-emerald-200' : currentRiskControls.rightSide.status === 'PENDING_WAIT' ? 'bg-blue-950/50 border-blue-500/50 text-blue-200' : 'bg-slate-900/60 border-slate-700 text-slate-300'}`}>
+                        <div className={`px-2.5 py-1.5 rounded border text-[10px] md:text-xs flex flex-wrap items-center justify-between gap-2 ${currentRiskControls.rightSide.status === 'CONFIRMED_BUY' ? 'bg-emerald-950/60 border-emerald-500/60 text-emerald-200' : currentRiskControls.rightSide.status === 'WAITING' ? 'bg-blue-950/50 border-blue-500/50 text-blue-200' : currentRiskControls.rightSide.status === 'ALREADY_TRIGGERED' ? 'bg-purple-950/40 border-purple-500/50 text-purple-200' : 'bg-slate-900/60 border-slate-700 text-slate-300'}`}>
                           <div>
                             <span className="font-bold mr-1.5">
-                              {currentRiskControls.rightSide.status === 'CONFIRMED_BUY' ? '✅ 右側確認買進觸發' : currentRiskControls.rightSide.status === 'PENDING_WAIT' ? '⏳ 待買狀態開啟 (等待右側確認)' : '🔍 右側確認待命'}
+                              {currentRiskControls.rightSide.status === 'CONFIRMED_BUY'
+                                ? '✅ 今日首次右側確認買進'
+                                : currentRiskControls.rightSide.status === 'WAITING'
+                                  ? '⏳ 跌幅達標 (等待首次右側確認)'
+                                  : currentRiskControls.rightSide.status === 'ALREADY_TRIGGERED'
+                                    ? 'ℹ️ 本波首次右側訊號已出現'
+                                    : '🔍 右側確認待命'}
                             </span>
                             <span className="text-[10px] opacity-90">
                               {currentRiskControls.rightSide.status === 'CONFIRMED_BUY'
-                                ? `${currentRiskControls.rightSide.confirmReasons.join(' + ')}｜買進後重置標籤`
-                                : currentRiskControls.rightSide.status === 'PENDING_WAIT'
-                                  ? `自 ${currentRiskControls.rightSide.triggerDate} 跌達 ${currentRiskControls.rightSide.triggerDrawdownPct.toFixed(1)}%，等待站上MA5或不破前低收紅K`
-                                  : `距60日高點 ${currentRiskControls.rightSide.currentDrawdownPct.toFixed(1)}% (門檻 -${currentRiskControls.rightSide.s1ThresholdPct}%)`}
+                                ? `${currentRiskControls.rightSide.confirmReasons.join(' + ')}｜買進後自動重置`
+                                : currentRiskControls.rightSide.status === 'WAITING'
+                                  ? `自 ${currentRiskControls.rightSide.triggerDate} 跌達 ${currentRiskControls.rightSide.triggerDrawdownPct.toFixed(1)}%，等待首次不破前低收紅K或站上MA5`
+                                  : currentRiskControls.rightSide.status === 'ALREADY_TRIGGERED'
+                                    ? `首次確認日 ${currentRiskControls.rightSide.firstConfirmDate}，今日非首日避免追價`
+                                    : `距60日高點 ${currentRiskControls.rightSide.currentDrawdownPct.toFixed(1)}% (門檻 -${currentRiskControls.rightSide.s1ThresholdPct}%)`}
                             </span>
                           </div>
-                          {(currentRiskControls.rightSide.status === 'PENDING_WAIT' || currentRiskControls.rightSide.status === 'CONFIRMED_BUY') && (
+                          {(currentRiskControls.rightSide.status === 'WAITING' || currentRiskControls.rightSide.status === 'CONFIRMED_BUY' || currentRiskControls.rightSide.status === 'ALREADY_TRIGGERED') && (
                             <button
                               onClick={() => {
                                 persistRightSideState(selectedHistorySymbol, { pendingBuy: false, lastResetDate: getTodayDate() });
                                 syncResetPendingBuyToSheet(selectedHistorySymbol);
-                                setToast(`已重置 ${selectedHistorySymbol} 待買標籤`);
+                                setToast(`已重置 ${selectedHistorySymbol} 右側確認波段`);
                               }}
                               className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-500/60 text-[10px] text-white"
                             >
-                              重置待買標籤
+                              重置波段標籤
                             </button>
                           )}
                         </div>
@@ -3738,7 +3818,7 @@ ${signalRules}
                           </div>
                           {currentRiskControls.isThemeSatellite && (
                             <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] border-t border-slate-700/60 pt-1">
-                              <span>20日ATR停損(2.5x): <b className={currentRiskControls.isAtrStopTriggered ? 'text-rose-400' : 'text-amber-300'}>{currentRiskControls.atrEntryStopPrice != null ? currentRiskControls.atrEntryStopPrice.toFixed(2) : '--'}</b> (通道:{currentRiskControls.atrChannelStopPrice != null ? currentRiskControls.atrChannelStopPrice.toFixed(2) : '--'})</span>
+                              <span>20日ATR停損({currentRiskControls.atrStopMultiplier}x): <b className={currentRiskControls.isAtrStopTriggered ? 'text-rose-400' : 'text-amber-300'}>{currentRiskControls.atrEntryStopPrice != null ? currentRiskControls.atrEntryStopPrice.toFixed(2) : '--'}</b> (通道:{currentRiskControls.atrChannelStopPrice != null ? currentRiskControls.atrChannelStopPrice.toFixed(2) : '--'})</span>
                               <span>+20%減碼25%門檻: <b className="text-cyan-300">max(8%,2×ATR%)={currentRiskControls.tier1DrawdownThreshold.toFixed(1)}%</b>{currentRiskControls.isTrailingTier1Armed ? ` (${currentRiskControls.trailingTier1ReducePrice.toFixed(2)})` : ''}</span>
                             </div>
                           )}
