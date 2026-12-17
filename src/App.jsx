@@ -2095,7 +2095,6 @@ const App = () => {
           }
           if (valid.length === 0) return null;
           const latest = valid[valid.length - 1];
-​
           if (mode === 'yoy' && valid.length >= 13) {
             const prevYear = valid[valid.length - 13];
             const yoy = ((latest.value - prevYear.value) / prevYear.value) * 100;
