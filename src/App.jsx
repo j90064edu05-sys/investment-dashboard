@@ -1927,10 +1927,8 @@ const App = () => {
     // 嚴格檢查 4 項 FRED 指標皆齊全 (&&)，避免部分殘缺鎖死當日快取
     const hasCompleteFredData = (d) => !!(d && d.fedRate && d.usCpiYoY && d.usUnrate && d.spread10Y2Y);
     const hasExtendedMetrics = (d) => !!(d && d.us10Y?.roc5dBps !== undefined && d.spread10Y2Y?.delta5dBps !== undefined);
-​
     let lastValid = {};
     try { lastValid = JSON.parse(localStorage.getItem('alpha_macro_last_valid') || '{}') || {}; } catch (e) { lastValid = {}; }
-​
     if (forceRefresh) {
       try { localStorage.removeItem('alpha_macro_data_cache'); } catch (e) {}
     } else {
@@ -1942,7 +1940,6 @@ const App = () => {
         }
       } catch (e) {}
     }
-​
     setMacroLoading(true);
     try {
       let gasResult = null;
