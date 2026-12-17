@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 
 /**
- * Alpha 投資戰情室 V57.2 (三類標的策略統一版 × 右側確認 × 殖利率ROC × 動態利差補償 × ATR動態停損與分層鎖利)
+ * Alpha 投資戰情室 V57.1 (三類標的策略統一版 × 右側確認 × 殖利率ROC × 動態利差補償 × ATR動態停損與分層鎖利)
  * 
  * [核心功能總覽]
  * 1. 標的策略分類：支援「市值型核心 (MARKET_CORE)」、「債券型核心 (BOND_CORE)」、「主題型衛星 (THEME_SATELLITE)」自動識別與手動覆寫。
@@ -1921,15 +1921,16 @@ const App = () => {
     return parts.length > 0 ? `【最新全球總體經濟數據 (${m.updatedAt || ''})】：${parts.join('、')}` : '總體經濟數據：暫無最新數據';
   }, []);
 
+// V57.2 三層高可用總經數據抓取 (GAS 雲端 -> AI_總經數據試算表備援 -> 前端 NY Fed / 最優 Proxy 併發補抓)
   const fetchMacroData = useCallback(async (forceRefresh = false, customGasUrl = '') => {
     const today = getTodayDate();
-    // 修正 V57.2 快取污染：必須 4 項 FRED 指標皆齊全才視為完整快取
+    // 嚴格檢查 4 項 FRED 指標皆齊全 (&&)，避免部分殘缺鎖死當日快取
     const hasCompleteFredData = (d) => !!(d && d.fedRate && d.usCpiYoY && d.usUnrate && d.spread10Y2Y);
     const hasExtendedMetrics = (d) => !!(d && d.us10Y?.roc5dBps !== undefined && d.spread10Y2Y?.delta5dBps !== undefined);
-
+​
     let lastValid = {};
     try { lastValid = JSON.parse(localStorage.getItem('alpha_macro_last_valid') || '{}') || {}; } catch (e) { lastValid = {}; }
-
+​
     if (forceRefresh) {
       try { localStorage.removeItem('alpha_macro_data_cache'); } catch (e) {}
     } else {
@@ -1941,13 +1942,13 @@ const App = () => {
         }
       } catch (e) {}
     }
-
+​
     setMacroLoading(true);
     try {
       let gasResult = null;
       let sheetResult = null;
       let dataSource = '前端直抓';
-
+​
       // 【第 1 層】優先從 GAS 雲端代理抓取（免 CORS，含 12 秒超時防手機卡死）
       const targetGasUrl = (customGasUrl || gasWebAppUrl || localStorage.getItem('gas_webapp_url') || '').trim();
       if (targetGasUrl) {
@@ -1979,8 +1980,8 @@ const App = () => {
           console.warn('[Macro] GAS GET_MACRO 逾時或失敗，切換至試算表備援:', e.message);
         }
       }
-
-      // 【第 2 層】Google 試算表「AI_總經數據」分頁備援（手機免設 GAS 也能秒讀！）
+​
+      // 【第 2 層】Google 試算表「AI_總經數據」分頁備援（手機免設 GAS 也能秒讀）
       if (!hasCompleteFredData(gasResult)) {
         try {
           const savedSheetUrl = (sheetUrl || localStorage.getItem('investment_sheet_url') || '').trim();
@@ -2019,7 +2020,7 @@ const App = () => {
           console.warn('[Macro] 讀取 AI_總經數據 分頁失敗:', e.message);
         }
       }
-
+​
       const preMerged = {
         fedRate: gasResult?.fedRate || sheetResult?.fedRate || null,
         usCpiYoY: gasResult?.usCpiYoY || sheetResult?.usCpiYoY || null,
@@ -2030,11 +2031,11 @@ const App = () => {
         dxy: gasResult?.dxy || sheetResult?.dxy || null,
         twii: gasResult?.twii || sheetResult?.twii || null
       };
-
-      // 【第 3 層】僅針對仍缺失的指標執行前端補抓（縮短超時、記憶可用 Proxy、併發抓取）
+​
+      // 【第 3 層】僅針對仍缺失的指標執行前端併發補抓（記憶最優 Proxy ＋ NY Fed EFFR 備援）
       const startYear = new Date().getFullYear() - 2;
       let preferredProxyName = null;
-
+​
       const fetchNyFedEffr = async () => {
         const effrUrl = 'https://markets.newyorkfed.org/api/rates/unsecured/effr/last/1.json';
         const parseEffr = (json) => {
@@ -2058,7 +2059,7 @@ const App = () => {
           return parseEffr(proxied);
         } catch (e) { return null; }
       };
-
+​
       const fetchFred = async (seriesId, mode = 'latest') => {
         const cleanFredUrl = `https://fred.stlouisfed.org/graph/fredgraph.csv?id=${encodeURIComponent(seriesId)}&cosd=${startYear}-01-01`;
         const encoded = encodeURIComponent(cleanFredUrl);
@@ -2070,7 +2071,7 @@ const App = () => {
           { name: 'corsproxy.io', url: `https://corsproxy.io/?url=${encoded}`, type: 'raw' },
           { name: 'cors.lol', url: `https://api.cors.lol/?url=${encoded}`, type: 'raw' }
         ];
-
+​
         try {
           const customProxy = localStorage.getItem('custom_proxy_url');
           if (customProxy && customProxy.trim() !== '') {
@@ -2079,8 +2080,7 @@ const App = () => {
             proxyList.unshift({ name: '自訂 Proxy', url: finalUrl, type: 'raw' });
           }
         } catch (e) {}
-
-        // 若前一條指標已有成功節點，將其排至最優先避免重複超時
+​
         if (preferredProxyName) {
           const idx = proxyList.findIndex(p => p.name === preferredProxyName);
           if (idx > 0) {
@@ -2088,7 +2088,7 @@ const App = () => {
             proxyList.unshift(best);
           }
         }
-
+​
         const parseFredCsv = (rawText) => {
           if (!rawText || typeof rawText !== 'string') return null;
           const trimmed = rawText.trim();
@@ -2107,7 +2107,7 @@ const App = () => {
           }
           if (valid.length === 0) return null;
           const latest = valid[valid.length - 1];
-
+​
           if (mode === 'yoy' && valid.length >= 13) {
             const prevYear = valid[valid.length - 13];
             const yoy = ((latest.value - prevYear.value) / prevYear.value) * 100;
@@ -2139,7 +2139,7 @@ const App = () => {
           }
           return { value: parseFloat(latest.value.toFixed(2)), date: latest.date };
         };
-
+​
         for (const proxy of proxyList) {
           try {
             const controller = new AbortController();
@@ -2163,7 +2163,7 @@ const App = () => {
         }
         return null;
       };
-
+​
       const fetchYahooMacro = async (sym, mode = 'basic') => {
         try {
           const range = (mode === 'tnx' || mode === 'vix') ? '1mo' : '5d';
@@ -2174,7 +2174,7 @@ const App = () => {
           const price = parseFloat(meta.regularMarketPrice);
           const prev = meta.chartPreviousClose ?? meta.previousClose ?? price;
           const changePct = prev > 0 ? ((price - prev) / prev) * 100 : 0;
-
+​
           const timestamps = result?.timestamp || [];
           const quote = result?.indicators?.quote?.[0] || {};
           const byDate = {};
@@ -2190,7 +2190,7 @@ const App = () => {
             byDate[rtDate] = { date: rtDate, close: price, high: Math.max(byDate[rtDate]?.high || price, price) };
           }
           const series = Object.keys(byDate).sort().map(k => byDate[k]);
-
+​
           if (mode === 'tnx') {
             const prev5 = series.length >= 6 ? series[series.length - 6].close : (series.length >= 2 ? series[0].close : price);
             const roc5dBps = parseFloat(((price - prev5) * 100).toFixed(1));
@@ -2205,7 +2205,7 @@ const App = () => {
           return { value: parseFloat(price.toFixed(2)), changePct: parseFloat(changePct.toFixed(2)) };
         } catch (e) { return null; }
       };
-
+​
       const [fedRate, usCpiYoY, usUnrate, spread10Y2Y, us10Y, vix, dxy, twii] = await Promise.all([
         preMerged.fedRate ? Promise.resolve(preMerged.fedRate) : fetchNyFedEffr().then(r => r || fetchFred('FEDFUNDS', 'latest')),
         preMerged.usCpiYoY ? Promise.resolve(preMerged.usCpiYoY) : fetchFred('CPIAUCSL', 'yoy'),
@@ -2216,11 +2216,11 @@ const App = () => {
         preMerged.dxy ? Promise.resolve(preMerged.dxy) : fetchYahooMacro('DX-Y.NYB', 'basic'),
         preMerged.twii ? Promise.resolve(preMerged.twii) : fetchYahooMacro('^TWII', 'basic')
       ]);
-
+​
       const updatedAt = new Intl.DateTimeFormat('sv-SE', {
         timeZone: 'Asia/Taipei', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit'
       }).format(new Date());
-
+​
       const result = {
         updatedAt,
         _source: dataSource,
@@ -2233,7 +2233,7 @@ const App = () => {
         dxy: dxy || lastValid.dxy || null,
         twii: twii || lastValid.twii || null
       };
-
+​
       setMacroData(result);
       const nextValid = { ...lastValid };
       ['fedRate', 'usCpiYoY', 'usUnrate', 'spread10Y2Y', 'us10Y', 'vix', 'dxy', 'twii'].forEach(k => {
@@ -2242,8 +2242,7 @@ const App = () => {
       nextValid.updatedAt = updatedAt;
       nextValid._source = dataSource;
       localStorage.setItem('alpha_macro_last_valid', JSON.stringify(nextValid));
-
-      // 只有 4 項 FRED 指標全部齊全才寫入當日完整快取，避免殘缺資料鎖死整天
+​
       if (hasCompleteFredData(result)) {
         localStorage.setItem('alpha_macro_data_cache', JSON.stringify({ cacheDate: today, data: result }));
       }
@@ -3668,7 +3667,7 @@ ${signalRules}
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex items-center justify-between h-16">
           <div className="flex items-center">
             <div className="bg-blue-600 p-2 rounded-lg"><TrendingUp className="h-6 w-6 text-white" /></div>
-            <span className="ml-3 text-xl font-bold tracking-wider">Alpha 投資戰情室 <span className="text-xs font-mono text-blue-400 bg-blue-950/60 px-2 py-0.5 rounded border border-blue-500/30 ml-1">V57.2</span></span>
+            <span className="ml-3 text-xl font-bold tracking-wider">Alpha 投資戰情室 <span className="text-xs font-mono text-blue-400 bg-blue-950/60 px-2 py-0.5 rounded border border-blue-500/30 ml-1">V57.1</span></span>
             {usdRate !== 1 && <span className="ml-4 text-xs bg-slate-700 px-2 py-1 rounded text-slate-300 flex items-center"><Globe className="w-3 h-3 mr-1"/> USD/TWD: {usdRate.toFixed(2)}</span>}
           </div>
           <div className="flex space-x-4">{['overview', 'history', 'chat', 'holdings', 'config'].map(tab => (<button key={tab} onClick={() => setActiveTab(tab)} className={`px-3 py-2 rounded-md text-sm font-medium transition-colors ${activeTab === tab ? 'bg-slate-900 text-blue-400' : 'text-slate-300 hover:bg-slate-700'}`}>{tab === 'overview' ? '資產總覽' : tab === 'history' ? '歷史走勢' : tab === 'chat' ? 'AI 助理' : tab === 'holdings' ? '持股明細' : '設定'}</button>))}</div>
