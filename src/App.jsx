@@ -15,20 +15,21 @@ import {
 } from 'lucide-react';
 
 /**
- * Alpha 投資戰情室 - 雲端自動 AI 分析引擎 (V58.1 帳本閉環與波段狀態機完整版)
+ * Alpha 投資戰情室 - 雲端自動 AI 分析引擎 (V58.2 帳本閉環與波段狀態機完整版)
  *
- * [V58.1 核心升級]
- * 1. 程式級出場執行計畫引擎 (buildExitExecutionPlanForGas)：
- *    - 依據剩餘股數 (shares)、台美股最小交易單位 (台股整數股 / 美股支援小數股) 與各項風控防線，預先精算每層停利與停損之「明確觸發價 (收盤價/現價 >= 或 <=)」及「明確賣出股數與剩餘股數」。
- *    - 涵蓋：第一層鎖利 (+20% 減碼 25%)、第二層鎖利 (+35% 減碼 50%)、第三層鎖利 (+35% 全數出清 100%)、20日 ATR 通道停損 (100%)、衛星硬停損與波段崩壞 (100%)、一般逢高減碼再平衡 (核心 20% / 衛星 25%，限昨收以上賣出)。
- * 2. AI 提示詞強制量化輸出：
- *    - 將精算好的「停利／停損執行指令清單」直接注入提示詞，嚴禁模型自行亂算股數；並強制要求 [SUMMARY] 與 [DETAIL] 在給出停利/停損/減碼建議時，必須寫出明確價格條件 (以上或以下) 與賣出股數。
- * 3. 14 層護欄強制補齊執行指令：
- *    - 凡最終燈號為 SELL_ALL 或 REDUCE（包含程式強制覆寫與 AI 共識決議），皆自動於簡評前段標註標準化【執行指令：觸發價條件 ＋ 明確賣出股數 ＋ 剩餘股數】，杜絕漏寫或算錯。
- * 4. 承襲 V57.2 全部功能：
- *    - 三類標的差異化策略 (市值型核心 / 債券型核心 / 主題型衛星) ＋ 舊版 THEMATIC_SATELLITE 自動轉換。
- *    - 右側確認純 K 線偵測 ＋ 10Y 殖利率 ROC 遲滯狀態機 ＋ 動態利差補償 ＋ 20日 ATR 通道停損 (常態 2.5x / 高利率 2.0x)。
- *    - 多源總經高可用架構 (FRED + NY Fed EFFR + BLS API v2 + 伺服器分層快取 + AI_總經數據 試算表備援)。
+ * [V58.2 核心升級]
+ * 1. 觀察名單雲端分頁與自動投資評估 (AI_觀察名單)：
+ *    - 新增「AI_觀察名單」分頁 (標的 / 名稱 / 類別 / 加入時間 / 備註)，支援從網頁端新增／移除，亦可直接在 Google 試算表手動增修。
+ *    - 每日定時排程 (08:30 / 12:00) 會自動合併「工作表1」持倉與「AI_觀察名單」標的進行深度分析，評估是否適合首次建倉或啟動定期定額，結果直接寫入「AI_分析報告」。
+ *    - 觀察名單標的在分析時自動進入【觀察名單建倉評估模式】，鎖定不輸出 REDUCE / SELL_ALL，專注依右側確認、10Y ROC、動態利差補償與景氣儀表板判斷進場時機。
+ * 2. 全欄位策略設定即時雙向同步 (UPDATE_SYMBOL_SETTING)：
+ *    - 新增 ADD_WATCHLIST、REMOVE_WATCHLIST、UPDATE_SYMBOL_SETTING 端點；網頁端調整任一標的（含觀察名單）之策略分類、DCA、加碼1/2、自動分析開關時，即時寫回「AI_策略設定」，確保雲端排程 100% 依最新設定執行。
+ *    - GET_REPORTS 同步回傳 watchlist 陣列，桌機、手機與 Google 試算表三端即時一致。
+ *
+ * [承襲 V58.1 / V57.2 完整功能]
+ * - 程式級停利／停損明確價位與賣出股數執行引擎 (buildExitExecutionPlanForGas)
+ * - 帳本閉環 (移動加權平均成本 × 出清歸零自動重置波段與右側確認邊界 × 鎖利防重複 SET_TRAILING_EXEC)
+ * - 三類標的差異化策略 (MARKET_CORE / BOND_CORE / THEME_SATELLITE) × 右側確認 × 10Y ROC × 動態利差補償 × 多源總經高可用架構
  */
 
 const DEMO_DATA = [
@@ -1735,7 +1736,14 @@ const App = () => {
   const [rightSideStates, setRightSideStates] = useState({});
   const [yieldRocPaused, setYieldRocPaused] = useState(false);
   const [trailingExecStates, setTrailingExecStates] = useState({});
-
+  const [watchlist, setWatchlist] = useState([]);
+  const watchlistRef = useRef([]);
+  const rawDataRef = useRef([]);
+  const fetchRealTimePricesRef = useRef(null);
+  const [newWatchSymbol, setNewWatchSymbol] = useState('');
+  const [newWatchName, setNewWatchName] = useState('');
+  const [newWatchCategory, setNewWatchCategory] = useState('股票');
+  const [newWatchProfile, setNewWatchProfile] = useState('MARKET_CORE');
   const [chatMessages, setChatMessages] = useState([{ role: 'assistant', content: '您好！我是您的 AI 投資助理。請試著問我：「核心資產績效如何？」' }]);
   const [chatInput, setChatInput] = useState('');
   const [isChatLoading, setIsChatLoading] = useState(false);
@@ -1954,11 +1962,56 @@ const App = () => {
     return sortableItems;
   }, [aggregatedHoldings, sortConfig, customOrder]);
 
+  const watchlistHoldings = useMemo(() => {
+    const activeSet = new Set(aggregatedHoldings.map(h => String(h['標的']).toUpperCase()));
+    return watchlist.map(w => {
+      const sym = String(w.symbol || '').trim().toUpperCase();
+      const name = w.name || sym;
+      const category = w.category || (name.includes('債') ? '債券' : '股票');
+      const isUS = isUsAsset(sym);
+      const currentPriceRaw = realTimePrices[sym] ?? null;
+      const extra = etfExtraData[sym] || {};
+      const prevClose = extra.prevClose ?? null;
+      const changePct = (currentPriceRaw != null && prevClose != null && prevClose > 0)
+        ? ((currentPriceRaw - prevClose) / prevClose)
+        : null;
+      return {
+        標的: sym,
+        名稱: name,
+        類別: category,
+        日期: w.addedAt || '',
+        note: w.note || '',
+        isUS,
+        isTD: false,
+        hasPosition: false,
+        isWatchlist: true,
+        isAlreadyHeld: activeSet.has(sym),
+        shares: 0,
+        costBasis: 0,
+        costBasisRaw: 0,
+        buyPrice: 0,
+        buyPriceRaw: 0,
+        currentPrice: currentPriceRaw || 0,
+        currentPriceRaw: currentPriceRaw || 0,
+        prevClose,
+        changePct,
+        marketValue: 0,
+        profitLoss: 0,
+        roi: 0,
+        isRealData: currentPriceRaw != null,
+        priceDate: extra.dateStr,
+        priceSource: extra.priceSource
+      };
+    });
+  }, [watchlist, aggregatedHoldings, realTimePrices, etfExtraData]);
+
   const tradableSymbols = useMemo(() => {
     const active = sortedHoldings.filter(h => h['類別'] !== '定存');
     const cleared = clearedHoldings.filter(h => h['類別'] !== '定存');
-    return [...active, ...cleared];
-  }, [sortedHoldings, clearedHoldings]);
+    const existingSet = new Set([...active, ...cleared].map(h => String(h['標的']).toUpperCase()));
+    const watchOnly = watchlistHoldings.filter(w => !existingSet.has(String(w['標的']).toUpperCase()));
+    return [...active, ...cleared, ...watchOnly];
+  }, [sortedHoldings, clearedHoldings, watchlistHoldings]);
 
   const prevSortRef = useRef(sortConfig);
   const prevOrderRef = useRef(customOrder);
@@ -2233,6 +2286,115 @@ const App = () => {
       await fetch(targetUrl + (targetUrl.includes('?') ? '&' : '?') + params.toString(), { method: 'GET', credentials: 'omit', cache: 'no-store' });
     } catch (e) {}
   };
+  
+  const syncFullSettingToSheet = async (symbol, cfg) => {
+    if (!gasWebAppUrl || !gasWebAppUrl.trim() || !symbol) return;
+    try {
+      const targetUrl = gasWebAppUrl.trim();
+      const params = new URLSearchParams({
+        action: 'UPDATE_SYMBOL_SETTING',
+        symbol,
+        type: cfg.type || 'CORE',
+        isDCA: String(Boolean(cfg.isDCA)),
+        addon: cfg.addon || 'PYRAMID',
+        addon2: cfg.addon2 || 'NONE',
+        autoAnalyze: String(cfg.autoAnalyze !== false),
+        profile: cfg.profile || ''
+      });
+      await fetch(targetUrl + (targetUrl.includes('?') ? '&' : '?') + params.toString(), { method: 'GET', credentials: 'omit', cache: 'no-store' });
+    } catch (e) {}
+  };
+
+  const syncAddWatchlistToSheet = async (item, settingEntry) => {
+    if (!gasWebAppUrl || !gasWebAppUrl.trim()) return;
+    try {
+      const targetUrl = gasWebAppUrl.trim();
+      const params = new URLSearchParams({
+        action: 'ADD_WATCHLIST',
+        symbol: item.symbol,
+        name: item.name || item.symbol,
+        category: item.category || '股票',
+        note: item.note || '',
+        profile: settingEntry.profile || 'MARKET_CORE',
+        isDCA: String(Boolean(settingEntry.isDCA)),
+        addon: settingEntry.addon || 'PYRAMID',
+        addon2: settingEntry.addon2 || 'NONE',
+        autoAnalyze: String(settingEntry.autoAnalyze !== false)
+      });
+      await fetch(targetUrl + (targetUrl.includes('?') ? '&' : '?') + params.toString(), { method: 'GET', credentials: 'omit', cache: 'no-store' });
+    } catch (e) {}
+  };
+
+  const syncRemoveWatchlistToSheet = async (symbol) => {
+    if (!gasWebAppUrl || !gasWebAppUrl.trim()) return;
+    try {
+      const targetUrl = gasWebAppUrl.trim();
+      const params = new URLSearchParams({ action: 'REMOVE_WATCHLIST', symbol });
+      await fetch(targetUrl + (targetUrl.includes('?') ? '&' : '?') + params.toString(), { method: 'GET', credentials: 'omit', cache: 'no-store' });
+    } catch (e) {}
+  };
+
+  const handleAddWatchlistItem = () => {
+    const sym = String(newWatchSymbol || '').trim().toUpperCase();
+    if (!sym) {
+      setToast('請輸入觀察標的代號（例如：2330.TW、0050.TW、NVDA）');
+      return;
+    }
+    if (sym === '定存' || sym.includes('-TD')) {
+      setToast('觀察名單僅支援股票、ETF 與債券標的');
+      return;
+    }
+    if (watchlistRef.current.some(w => String(w.symbol).toUpperCase() === sym)) {
+      setToast(`${sym} 已在觀察名單中`);
+      return;
+    }
+    const name = String(newWatchName || '').trim() || sym;
+    const category = newWatchCategory || (name.includes('債') ? '債券' : '股票');
+    const normProf = normalizeStrategyProfile(newWatchProfile) || getDefaultStrategyProfile(sym, name, category, 'CORE');
+    const resolvedType = STRATEGY_PROFILES[normProf]?.type || 'CORE';
+    const nowStr = new Intl.DateTimeFormat('sv-SE', {
+      timeZone: 'Asia/Taipei', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit'
+    }).format(new Date());
+
+    const newItem = { symbol: sym, name, category, addedAt: nowStr, note: '' };
+    const nextList = [...watchlistRef.current, newItem];
+    watchlistRef.current = nextList;
+    setWatchlist(nextList);
+    try { localStorage.setItem('alpha_watchlist', JSON.stringify(nextList)); } catch (e) {}
+
+    const defaultSetting = investmentSettings[sym] || {
+      type: resolvedType,
+      profile: normProf,
+      isDCA: false,
+      addon: 'PYRAMID',
+      addon2: 'NONE',
+      autoAnalyze: true
+    };
+    const nextSettingEntry = { ...defaultSetting, profile: normProf, type: resolvedType };
+    const nextSettings = { ...investmentSettings, [sym]: nextSettingEntry };
+    setInvestmentSettings(nextSettings);
+    try { localStorage.setItem('investment_settings', JSON.stringify(nextSettings)); } catch (e) {}
+
+    const nextClass = { ...assetClassifications, [sym]: resolvedType };
+    setAssetClassifications(nextClass);
+    try { localStorage.setItem('investment_asset_classifications', JSON.stringify(nextClass)); } catch (e) {}
+
+    syncAddWatchlistToSheet(newItem, nextSettingEntry);
+    setNewWatchSymbol('');
+    setNewWatchName('');
+    setToast(`✅ 已加入觀察名單：${sym} (${name})，正在抓取即時報價並同步至雲端...`);
+    fetchRealTimePrices(rawDataRef.current.length > 0 ? rawDataRef.current : rawData, false, nextList);
+  };
+
+  const handleRemoveWatchlistItem = (symbol) => {
+    const symUpper = String(symbol || '').trim().toUpperCase();
+    const nextList = watchlistRef.current.filter(w => String(w.symbol).toUpperCase() !== symUpper);
+    watchlistRef.current = nextList;
+    setWatchlist(nextList);
+    try { localStorage.setItem('alpha_watchlist', JSON.stringify(nextList)); } catch (e) {}
+    syncRemoveWatchlistToSheet(symUpper);
+    setToast(`已從觀察名單移除：${symUpper}`);
+  };
 
   const parseAndStoreCloudRows = useCallback((rows, sourceLabel = 'Google表單') => {
     if (!Array.isArray(rows) || rows.length === 0) return 0;
@@ -2348,6 +2510,51 @@ const App = () => {
                 try { localStorage.setItem('alpha_trailing_exec_states', JSON.stringify(next)); } catch (e) {}
                 return next;
               });
+            }
+			if (Array.isArray(json.watchlist)) {
+              const prevSymSet = new Set(watchlistRef.current.map(w => String(w.symbol || '').toUpperCase()));
+              const hasNewWatchSymbols = json.watchlist.some(w => w.symbol && !prevSymSet.has(String(w.symbol).toUpperCase()));
+
+              watchlistRef.current = json.watchlist;
+              setWatchlist(json.watchlist);
+              try { localStorage.setItem('alpha_watchlist', JSON.stringify(json.watchlist)); } catch (e) {}
+
+              if (json.watchlist.length > 0) {
+                setInvestmentSettings(prev => {
+                  const updated = { ...prev };
+                  let changed = false;
+                  json.watchlist.forEach(w => {
+                    if (w.symbol && !updated[w.symbol]) {
+                      const defProf = getDefaultStrategyProfile(w.symbol, w.name, w.category, 'CORE');
+                      updated[w.symbol] = {
+                        type: STRATEGY_PROFILES[defProf].type,
+                        profile: defProf,
+                        isDCA: false, addon: 'PYRAMID', addon2: 'NONE', autoAnalyze: true
+                      };
+                      changed = true;
+                    }
+                  });
+                  if (changed) localStorage.setItem('investment_settings', JSON.stringify(updated));
+                  return changed ? updated : prev;
+                });
+
+                const cachedPrices = getPriceCache();
+                const todayStr = getTodayDate();
+                const needsPriceBackfill = json.watchlist.some(w => {
+                  const sym = String(w.symbol || '').toUpperCase();
+                  const c = cachedPrices[sym];
+                  return sym && (!c || c.date !== todayStr || c.price == null);
+                });
+
+                if (hasNewWatchSymbols && needsPriceBackfill) {
+                  if (rawDataRef.current.length > 0 && fetchRealTimePricesRef.current) {
+                    setToast(`☁️ 已同步雲端觀察名單 (${json.watchlist.length} 檔)，自動補抓即時報價中...`);
+                    fetchRealTimePricesRef.current(rawDataRef.current, false, json.watchlist);
+                  } else {
+                    console.log(`[Watchlist] 已同步 ${json.watchlist.length} 檔觀察標的，待帳本載入完成後自動合併抓取即時報價`);
+                  }
+                }
+              }
             }
             if (Array.isArray(json.rows)) {
               const loaded = parseAndStoreCloudRows(json.rows, 'GAS 雲端引擎');
@@ -2758,21 +2965,28 @@ const App = () => {
         priceDate: extraMap[symbol]?.dateStr, priceSource: extraMap[symbol]?.priceSource
       };
     });
+    rawDataRef.current = data;
     setPortfolioData(enrichedData); setRawData(data);
   };
-  const fetchRealTimePrices = async (data, forceUpdate = false) => {
+  const fetchRealTimePrices = async (data, forceUpdate = false, watchlistOverride = null) => {
     if (globalAbortRef.current) globalAbortRef.current.abort();
     globalAbortRef.current = new AbortController();
     const signal = globalAbortRef.current.signal;
     setPriceLoading(true); setUpdateError(null); setLoadingMessage('更新即時股價中...');
-    const uniqueSymbols = [...new Set(data.map(item => item['標的']))];
+    const activeWatchlist = Array.isArray(watchlistOverride) ? watchlistOverride : watchlistRef.current;
+    const uniqueSymbols = [...new Set([
+      ...(Array.isArray(data) ? data.map(item => item['標的']) : []),
+      ...activeWatchlist.map(w => w.symbol)
+    ].filter(Boolean))];
     const symbolsToFetchList = uniqueSymbols.filter(s => s !== '定存' && !s.includes('-TD'));
     if (!symbolsToFetchList.includes('TWD=X')) symbolsToFetchList.push('TWD=X');
     if (!symbolsToFetchList.includes('^TNX')) symbolsToFetchList.push('^TNX');
-    if (!symbolsToFetchList.includes('^TYX')) symbolsToFetchList.push('^TYX'); 
+    if (!symbolsToFetchList.includes('^TYX')) symbolsToFetchList.push('^TYX');
     const tePromise = fetchTradingEconomicsYields(signal);
-    const symbolToName = {}; data.forEach(item => { symbolToName[item['標的']] = item['名稱']; });
-    const newPrices = { ...realTimePrices }; const newEtfData = { ...etfExtraData }; 
+    const symbolToName = {};
+    if (Array.isArray(data)) data.forEach(item => { symbolToName[item['標的']] = item['名稱']; });
+    activeWatchlist.forEach(w => { if (!symbolToName[w.symbol]) symbolToName[w.symbol] = w.name; });
+    const newPrices = { ...realTimePrices }; const newEtfData = { ...etfExtraData };
     const misPriceMap = {}; const misPrevPriceMap = {}; const misTimeMap = {}; const misEtfNavMap = {}; const misEtfPriceMap = {};
     try {
       if (signal.aborted) throw new Error('AbortError');
@@ -2877,6 +3091,7 @@ const App = () => {
       setPriceLoading(false);
     }
   };
+  fetchRealTimePricesRef.current = fetchRealTimePrices;
   const callGeminiWithFallback = async (prompt, customTemperature = 0.2, parentSignal = null) => {
     if (!geminiApiKey) {
       setToast("請先至「設定」頁面輸入 Google Gemini API Key");
@@ -3059,11 +3274,18 @@ ${macroContextStr}
       const atrContextText = isThemeSatellite
         ? `\n- 主題型衛星 20日 ATR 動態波幅通道停損：ATR(20)=${atr20 != null ? formatPrice(atr20) : '無'} (${atr20Pct != null ? atr20Pct.toFixed(2) + '%' : '--'})｜成本停損價(avgCost - ${rc.atrStopMultiplier}×ATR20)=${atrEntryStopPrice != null ? formatPrice(atrEntryStopPrice) : '無'}｜波段通道參考(wavePeak - ${rc.atrStopMultiplier}×ATR20)=${atrChannelStopPrice != null ? formatPrice(atrChannelStopPrice) : '無'}。`
         : '';
-      const holdingContext = `持倉現況：標的策略類型=${profileMeta.label}、平均成本=${avgCost > 0 ? formatPrice(avgCost) : '無'}、未實現報酬率=${unrealizedRoiPct !== null ? (unrealizedRoiPct >= 0 ? '+' : '') + unrealizedRoiPct.toFixed(2) + '%' : '無'}、波段最高價=${wavePeakPrice > 0 ? formatPrice(wavePeakPrice) : '無'}(距高點回撤${waveDrawdownPct.toFixed(2)}%)、近60日高點=${recentPeak60d > 0 ? formatPrice(recentPeak60d) : '無'}(回落${drawdown60dPct.toFixed(2)}%)、月線乖離=${bias20Pct !== null ? (bias20Pct >= 0 ? '+' : '') + bias20Pct.toFixed(2) + '%' : '無'}、季線狀態=${belowMA60 ? '已跌破MA60' : '站穩MA60之上'}。${atrContextText}\n階梯式移動鎖利狀態：${trailingStatusText}。`;
+      const isWatchlistOnly = !rc.hasPosition && (Boolean(assetInfo?.isWatchlist) || !rc.lastClearedDate);
+      const holdingContext = rc.hasPosition
+        ? `持倉現況：標的策略類型=${profileMeta.label}、目前剩餘持股=${rc.exitPlan.totalSharesText}、平均成本=${avgCost > 0 ? formatPrice(avgCost) : '無'}、未實現報酬率=${unrealizedRoiPct !== null ? (unrealizedRoiPct >= 0 ? '+' : '') + unrealizedRoiPct.toFixed(2) + '%' : '無'}、波段最高價=${wavePeakPrice > 0 ? formatPrice(wavePeakPrice) : '無'}(距高點回撤${waveDrawdownPct.toFixed(2)}%)、近60日高點=${recentPeak60d > 0 ? formatPrice(recentPeak60d) : '無'}(回落${drawdown60dPct.toFixed(2)}%)、月線乖離=${bias20Pct !== null ? (bias20Pct >= 0 ? '+' : '') + bias20Pct.toFixed(2) + '%' : '無'}、季線狀態=${belowMA60 ? '已跌破MA60' : '站穩MA60之上'}。${atrContextText}\n階梯式移動鎖利狀態：${trailingStatusText}。`
+        : isWatchlistOnly
+          ? `持倉現況：標的策略類型=${profileMeta.label}、狀態=【觀察名單（尚未建倉，持股=0股）】、近60日高點=${recentPeak60d > 0 ? formatPrice(recentPeak60d) : '無'}(回落${drawdown60dPct.toFixed(2)}%)、月線乖離=${bias20Pct !== null ? (bias20Pct >= 0 ? '+' : '') + bias20Pct.toFixed(2) + '%' : '無'}、季線狀態=${belowMA60 ? '已跌破MA60' : '站穩MA60之上'}。請專注評估現在是否適合首次進場投資，嚴禁輸出 REDUCE 或 SELL_ALL。`
+          : `持倉現況：標的策略類型=${profileMeta.label}、目前空手(已出清歸零${rc.lastClearedDate ? `於${rc.lastClearedDate}` : ''})、近60日高點=${recentPeak60d > 0 ? formatPrice(recentPeak60d) : '無'}(回落${drawdown60dPct.toFixed(2)}%)、月線乖離=${bias20Pct !== null ? (bias20Pct >= 0 ? '+' : '') + bias20Pct.toFixed(2) + '%' : '無'}、季線狀態=${belowMA60 ? '已跌破MA60' : '站穩MA60之上'}。禁止輸出 REDUCE 或 SELL_ALL。`;
 	  const ep = rc.exitPlan;
       const fmtOptP = (v) => (v != null && !isNaN(v)) ? formatPrice(v) : '--';
       const exitExecutionPrompt = !rc.hasPosition
-        ? `【停利／停損出場執行規格】：目前空手 (0股)，無可賣出部位，禁止輸出 REDUCE 或 SELL_ALL。`
+		? (isWatchlistOnly
+         ? `【觀察名單首次建倉評估規格】：目前為觀察名單 (0股)，無可賣出部位，禁止輸出 REDUCE 或 SELL_ALL。請評估現在是否適合投資，並提供分批建倉參考價（S1=${formatPrice(currentPrice * (1 - adjustedTiers[0] / 100))} / S2=${formatPrice(currentPrice * (1 - adjustedTiers[1] / 100))} / S3=${formatPrice(currentPrice * (1 - adjustedTiers[2] / 100))}，權重 ${sizingWeight.toFixed(2)}x）。`
+         : `【停利／停損出場執行規格】：目前空手 (0股)，無可賣出部位，禁止輸出 REDUCE 或 SELL_ALL。`)
         : [
             `【停利／停損明確賣出價位與股數清單 (程式精算，目前持有 ${ep.totalSharesText}，請嚴格引用以下數字，禁止自行估算股數)】：`,
             `- 一般逢高停利/再平衡減碼 (${ep.generalReducePct}%)：限「現價/收盤價 >= ${fmtOptP(ep.generalReduceMinPrice)} (昨收) 以上」賣出 ${ep.sellGeneralText}（賣出後剩餘 ${ep.remainAfterGeneralText}）${ep.generalReduceRefHighPrice ? `；過熱壓力參考布林上軌 >= ${fmtOptP(ep.generalReduceRefHighPrice)}` : ''}。`,
@@ -3354,6 +3576,9 @@ ${signalRules}
             triggerDrawdownPct: rightSide.triggerDrawdownPct
           });
         }
+		if (isWatchlistOnly) {
+          finalResult.summary = `【觀察名單】` + finalResult.summary;
+        }
         const modePrefix = customAnalysisType === 'STRATEGY_BACKTEST' ? '【策略回測】' : '';
         const consensusSummary = `${modePrefix}【多數決共識 (${maxCount}/${results.length})】${finalResult.summary}`;
         if (activeHistorySymbolRef.current === symbol && !signal.aborted && aiAnalysisType === customAnalysisType) {
@@ -3535,6 +3760,7 @@ ${signalRules}
     }
   }, [activeTab, selectedHistorySymbol, timeframe, cloudReports]); 
   const performFetch = async (url) => {
+	rawDataRef.current = [];
     setLoading(true); setError(null); setUpdateError(null); setRealTimePrices({}); setHistoricalData({}); setPortfolioHealth(null);
     let cleanUrl = url ? String(url).trim() : '';
     if (!cleanUrl) { setError('請輸入有效的網址'); setLoading(false); return; }
@@ -3613,11 +3839,16 @@ ${signalRules}
       const { text: reply } = await callGeminiWithFallback(prompt); setChatMessages(prev => [...prev, { role: 'assistant', content: reply }]);
     } catch (err) { setChatMessages(prev => [...prev, { role: 'assistant', content: `抱歉，AI 暫時無法回應 (${String(err.message)})` }]); } finally { setIsChatLoading(false); }
   };
+  
   const handleSettingChange = (symbol, key, value) => {
     const holding = aggregatedHoldings.find(h => h['標的'] === symbol);
+    const watchItem = watchlistRef.current.find(w => w.symbol === symbol);
+    const itemName = holding?.['名稱'] || watchItem?.name || symbol;
+    const itemCategory = holding?.['類別'] || watchItem?.category || '股票';
+
     const currentSettings = investmentSettings[symbol] || {
       type: 'CORE',
-      profile: getDefaultStrategyProfile(symbol, holding?.['名稱'], holding?.['類別'], 'CORE'),
+      profile: getDefaultStrategyProfile(symbol, itemName, itemCategory, 'CORE'),
       isDCA: false, addon: 'PYRAMID', addon2: 'NONE', autoAnalyze: true
     };
     let nextEntry = { ...currentSettings, [key]: value };
@@ -3631,24 +3862,24 @@ ${signalRules}
         setAssetClassifications(newClassifications);
         localStorage.setItem('investment_asset_classifications', JSON.stringify(newClassifications));
         setToast(`${symbol} 策略類型已設為：${STRATEGY_PROFILES[normProf].label}`);
-        syncProfileSettingToSheet(symbol, normProf, nextType);
       }
     } else if (key === 'type') {
-      const mappedProfile = getDefaultStrategyProfile(symbol, holding?.['名稱'], holding?.['類別'], value);
+      const mappedProfile = getDefaultStrategyProfile(symbol, itemName, itemCategory, value);
       nextEntry.profile = mappedProfile;
       const newClassifications = { ...assetClassifications, [symbol]: value };
       setAssetClassifications(newClassifications);
       localStorage.setItem('investment_asset_classifications', JSON.stringify(newClassifications));
-      syncProfileSettingToSheet(symbol, mappedProfile, value);
     }
     const newSettings = { ...investmentSettings, [symbol]: nextEntry };
     setInvestmentSettings(newSettings);
     localStorage.setItem('investment_settings', JSON.stringify(newSettings));
     if (key === 'autoAnalyze') {
       setToast(`${symbol} 自動分析已設為：${value ? '開啟 (ON)' : '關閉 (OFF)'}`);
-      syncAutoSettingToSheet(symbol, value);
     }
+    // 全欄位即時同步至雲端 AI_策略設定 (確保觀察名單與持股皆與 GAS 排程 100% 同步)
+    syncFullSettingToSheet(symbol, nextEntry);
   };
+  
   const requestSort = (key) => {
     let direction = 'desc'; if (sortConfig.key === key && sortConfig.direction === 'desc') direction = 'asc';
     const newSortConfig = { key, direction }; setSortConfig(newSortConfig); localStorage.setItem('investment_sort_config', JSON.stringify(newSortConfig));
@@ -3698,6 +3929,16 @@ ${signalRules}
     const savedYieldRocPaused = localStorage.getItem('alpha_yield_roc_paused');
 	const savedTrailingExec = localStorage.getItem('alpha_trailing_exec_states');
     if (savedTrailingExec) { try { setTrailingExecStates(JSON.parse(savedTrailingExec)); } catch (e) {} }
+	const savedWatchlist = localStorage.getItem('alpha_watchlist');
+    if (savedWatchlist) {
+      try {
+        const parsedWatch = JSON.parse(savedWatchlist);
+        if (Array.isArray(parsedWatch)) {
+          watchlistRef.current = parsedWatch;
+          setWatchlist(parsedWatch);
+        }
+      } catch (e) {}
+    }
     if (savedKey) setGeminiApiKey(savedKey);
     if (savedReportUrl) setReportSheetUrl(savedReportUrl);
     if (savedGasUrl) setGasWebAppUrl(savedGasUrl);
@@ -3849,7 +4090,7 @@ ${signalRules}
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex items-center justify-between h-16">
           <div className="flex items-center">
             <div className="bg-blue-600 p-2 rounded-lg"><TrendingUp className="h-6 w-6 text-white" /></div>
-            <span className="ml-3 text-xl font-bold tracking-wider">Alpha 投資戰情室 <span className="text-xs font-mono text-blue-400 bg-blue-950/60 px-2 py-0.5 rounded border border-blue-500/30 ml-1">V58.1</span></span>
+            <span className="ml-3 text-xl font-bold tracking-wider">Alpha 投資戰情室 <span className="text-xs font-mono text-blue-400 bg-blue-950/60 px-2 py-0.5 rounded border border-blue-500/30 ml-1">V58.2</span></span>
             {usdRate !== 1 && <span className="ml-4 text-xs bg-slate-700 px-2 py-1 rounded text-slate-300 flex items-center"><Globe className="w-3 h-3 mr-1"/> USD/TWD: {usdRate.toFixed(2)}</span>}
           </div>
           <div className="flex space-x-4">{['overview', 'history', 'chat', 'holdings', 'config'].map(tab => (<button key={tab} onClick={() => setActiveTab(tab)} className={`px-3 py-2 rounded-md text-sm font-medium transition-colors ${activeTab === tab ? 'bg-slate-900 text-blue-400' : 'text-slate-300 hover:bg-slate-700'}`}>{tab === 'overview' ? '資產總覽' : tab === 'history' ? '歷史走勢' : tab === 'chat' ? 'AI 助理' : tab === 'holdings' ? '持股明細' : '設定'}</button>))}</div>
@@ -3970,7 +4211,10 @@ ${signalRules}
                       <div className="flex justify-between items-center gap-1">
                         <span className="font-bold">
                           {String(item['標的'])}
-                          {!item.hasPosition && <span className="text-[10px] text-cyan-300 ml-1">(空手)</span>}
+                          {!item.hasPosition && (
+							<span className={`text-[10px] ml-1 ${item.isWatchlist ? 'text-purple-300' : 'text-cyan-300'}`}>
+							{item.isWatchlist ? '(觀察)' : '(空手)'}
+							</span>)}
                         </span>
                         <span className={`text-[10px] px-1.5 py-0.5 rounded border ${selectedHistorySymbol === item['標的'] ? 'bg-white/15 border-white/30 text-white' : `${pMeta.bg} ${pMeta.border} ${pMeta.color}`}`}>{pMeta.shortLabel}</span>
                       </div>
@@ -3982,7 +4226,9 @@ ${signalRules}
                             <span className={item.profitLoss >= 0 ? 'text-red-300' : 'text-green-300'}>{formatPercent(item.roi)}</span>
                           </>
                         ) : (
-                          <span className="text-cyan-300">空手觀察中</span>
+                        <span className={item.isWatchlist ? 'text-purple-300' : 'text-cyan-300'}>
+							{item.isWatchlist ? '觀察名單追蹤' : '空手觀察中'}
+						</span>
                         )}
                       </div>
                     </button>
@@ -4391,8 +4637,10 @@ ${signalRules}
                             </div>
                           ) : (
                             <div className="text-[10px] text-cyan-300 border-t border-slate-700/60 pt-1">
-                              ⚪ 目前空手（已出清歸零{currentRiskControls.lastClearedDate ? `於 ${currentRiskControls.lastClearedDate}` : ''}），波段高點、鎖利旗標與右側波段皆已自動重置，專注觀察下一次買點。
-                            </div>
+								{currentRiskControls.lastClearedDate
+								? `⚪ 目前空手（已出清歸零於 ${currentRiskControls.lastClearedDate}），波段高點、鎖利旗標與右側波段皆已自動重置，專注觀察下一次買點。`
+								: `👁️ 觀察名單追蹤中（尚未建倉），系統與雲端排程將自動監控右側確認與總經濾網，評估首次進場投資時機。`}
+							</div>
                           )}
                         </div>
                       </div>
@@ -4652,6 +4900,298 @@ ${signalRules}
                   </tbody>
                 </table>
               </div>
+            </div>
+			{/* V58.2 觀察名單管理與策略設定區塊 (不計入資產總覽與報酬率) */}
+            <div className="mt-8 bg-slate-800/90 rounded-xl border border-cyan-500/40 shadow-lg p-4 md:p-5 space-y-4">
+              <div className="flex flex-col md:flex-row md:items-center justify-between gap-2 border-b border-slate-700 pb-3">
+                <div>
+                  <h4 className="text-base md:text-lg font-bold text-white flex items-center gap-2">
+                    <Target className="w-5 h-5 text-cyan-400" />
+                    觀察名單 (Watchlist) — 策略監控與雲端自動投資評估
+                  </h4>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    名單內標的不計入資產總值，但可獨立設定策略類型、定期定額、加碼條件與自動分析；系統與 Google 表單排程（08:30 / 12:00）將自動分析是否適合進場投資。
+                  </p>
+                </div>
+                <span className="text-xs font-mono px-2.5 py-1 rounded bg-cyan-950/70 border border-cyan-500/40 text-cyan-300 self-start md:self-auto">
+                  追蹤中：{watchlistHoldings.length} 檔
+                </span>
+              </div>
+
+              {/* 新增觀察標的表單 */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-2.5 items-end bg-slate-900/60 p-3 rounded-lg border border-slate-700/80">
+                <div className="lg:col-span-3">
+                  <label className="block text-[11px] text-slate-400 mb-1">標的代號 (必填)</label>
+                  <input
+                    type="text"
+                    value={newWatchSymbol}
+                    onChange={(e) => setNewWatchSymbol(e.target.value)}
+                    onKeyDown={(e) => { if (e.key === 'Enter') handleAddWatchlistItem(); }}
+                    placeholder="如 2330.TW / 00679B.TWO / NVDA"
+                    className="w-full bg-slate-800 border border-slate-600 rounded px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-cyan-400"
+                  />
+                </div>
+                <div className="lg:col-span-3">
+                  <label className="block text-[11px] text-slate-400 mb-1">名稱 (選填)</label>
+                  <input
+                    type="text"
+                    value={newWatchName}
+                    onChange={(e) => setNewWatchName(e.target.value)}
+                    onKeyDown={(e) => { if (e.key === 'Enter') handleAddWatchlistItem(); }}
+                    placeholder="如 台積電 / 輝達"
+                    className="w-full bg-slate-800 border border-slate-600 rounded px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-cyan-400"
+                  />
+                </div>
+                <div className="lg:col-span-2">
+                  <label className="block text-[11px] text-slate-400 mb-1">類別</label>
+                  <select
+                    value={newWatchCategory}
+                    onChange={(e) => {
+                      const cat = e.target.value;
+                      setNewWatchCategory(cat);
+                      if (cat === '債券') setNewWatchProfile('BOND_CORE');
+                      else if (newWatchProfile === 'BOND_CORE') setNewWatchProfile('MARKET_CORE');
+                    }}
+                    className="w-full bg-slate-800 border border-slate-600 rounded px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-cyan-400"
+                  >
+                    <option value="股票">股票</option>
+                    <option value="債券">債券</option>
+                  </select>
+                </div>
+                <div className="lg:col-span-2">
+                  <label className="block text-[11px] text-slate-400 mb-1">預設策略類型</label>
+                  <select
+                    value={newWatchProfile}
+                    onChange={(e) => setNewWatchProfile(e.target.value)}
+                    className="w-full bg-slate-800 border border-slate-600 rounded px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-cyan-400"
+                  >
+                    <option value="MARKET_CORE">市值型核心</option>
+                    <option value="BOND_CORE">債券型核心</option>
+                    <option value="THEME_SATELLITE">主題型衛星</option>
+                  </select>
+                </div>
+                <div className="lg:col-span-2">
+                  <button
+                    onClick={handleAddWatchlistItem}
+                    className="w-full bg-cyan-600 hover:bg-cyan-500 text-white px-3 py-1.5 rounded text-xs font-semibold flex items-center justify-center gap-1 transition-colors shadow"
+                  >
+                    <PlusCircle className="w-3.5 h-3.5" />
+                    加入觀察名單
+                  </button>
+                </div>
+              </div>
+
+              {/* 觀察名單清單 (手機卡片 + 桌機表格) */}
+              {watchlistHoldings.length === 0 ? (
+                <div className="text-center py-6 text-xs text-slate-500 bg-slate-900/40 rounded-lg border border-dashed border-slate-700">
+                  目前尚未新增觀察標的。請於上方輸入標的代號（台股請加 .TW 或 .TWO，美股直接輸入代號），即可同步至 Google 表單「AI_觀察名單」並納入每日自動分析。
+                </div>
+              ) : (
+                <>
+                  {/* 手機版觀察卡片 */}
+                  <div className="block md:hidden space-y-3">
+                    {watchlistHoldings.map((row) => {
+                      const signal = aiSignals[row['標的']];
+                      const pureCode = getPureCode(row['標的']);
+                      const cloudRep = cloudReports[row['標的']] || cloudReports[pureCode];
+                      const settings = investmentSettings[row['標的']] || { type: 'CORE', isDCA: false, addon: 'PYRAMID', addon2: 'NONE', autoAnalyze: true };
+                      const profileId = resolveStrategyProfile(row['標的'], row['名稱'], row['類別'], settings);
+                      const profileMeta = STRATEGY_PROFILES[profileId];
+                      const isDCA = settings.isDCA;
+                      const addonLogic = settings.addon;
+                      const addon2Logic = settings.addon2;
+                      const autoAnalyze = settings.autoAnalyze !== false;
+                      return (
+                        <div key={row['標的']} className="bg-slate-900/70 p-3.5 rounded-xl border border-slate-700 space-y-2.5">
+                          <div className="flex justify-between items-start gap-2">
+                            <div>
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                {signal?.includes('ADD') && <div className="w-2 h-2 rounded-full bg-green-500 animate-pulse" />}
+                                {signal === 'HOLD' && <div className="w-2 h-2 rounded-full bg-yellow-500 animate-pulse" />}
+                                <span className="font-bold text-white text-base">{String(row['標的'])}</span>
+                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-cyan-950/80 border border-cyan-500/50 text-cyan-300">觀察中</span>
+                                {row.isAlreadyHeld && <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-950/80 border border-emerald-500/50 text-emerald-300">已轉持倉</span>}
+                              </div>
+                              <div className="text-xs text-slate-400 mt-0.5">{String(row['名稱'])}</div>
+                            </div>
+                            <div className="text-right">
+                              <div className="text-base font-bold font-mono text-yellow-400">
+                                {row.isRealData ? `${row.isUS ? '$' : ''}${formatPrice(row.currentPriceRaw)}` : '--'}
+                              </div>
+                              {row.changePct != null && (
+                                <div className={`text-[11px] font-mono ${row.changePct >= 0 ? 'text-red-400' : 'text-green-400'}`}>
+                                  {row.changePct >= 0 ? '+' : ''}{formatPercent(row.changePct)}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="bg-slate-800/80 p-2 rounded-lg space-y-1.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs text-slate-400">策略類型</span>
+                              <select value={profileId} onChange={(e) => handleSettingChange(row['標的'], 'profile', e.target.value)} className={`text-xs px-2 py-0.5 rounded border bg-slate-900 ${profileMeta.color} ${profileMeta.border}`}>
+                                <option value="MARKET_CORE">市值型核心</option>
+                                <option value="BOND_CORE">債券型核心</option>
+                                <option value="THEME_SATELLITE">主題型衛星</option>
+                              </select>
+                            </div>
+                            <div className="flex items-center justify-between">
+                              <span className="text-xs text-slate-400 flex items-center"><Repeat className="w-3 h-3 mr-1" />定期定額</span>
+                              <button onClick={() => handleSettingChange(row['標的'], 'isDCA', !isDCA)} className={`w-8 h-4 rounded-full transition-colors relative ${isDCA ? 'bg-green-500' : 'bg-slate-600'}`}><div className={`absolute top-0.5 left-0.5 w-3 h-3 bg-white rounded-full transition-transform ${isDCA ? 'translate-x-4' : 'translate-x-0'}`} /></button>
+                            </div>
+                            <div className="flex items-center justify-between">
+                              <span className="text-xs text-slate-400 flex items-center"><Bot className="w-3 h-3 mr-1 text-purple-400" />自動分析</span>
+                              <button onClick={() => handleSettingChange(row['標的'], 'autoAnalyze', !autoAnalyze)} className={`w-8 h-4 rounded-full transition-colors relative ${autoAnalyze ? 'bg-purple-500' : 'bg-slate-600'}`}><div className={`absolute top-0.5 left-0.5 w-3 h-3 bg-white rounded-full transition-transform ${autoAnalyze ? 'translate-x-4' : 'translate-x-0'}`} /></button>
+                            </div>
+                            <div className="flex items-center justify-between pt-1 border-t border-slate-700/60">
+                              <span className="text-[10px] text-slate-400">加碼 1</span>
+                              <select value={addonLogic} onChange={(e) => handleSettingChange(row['標的'], 'addon', e.target.value)} className="text-[10px] px-2 py-0.5 rounded border border-slate-600 bg-slate-900 text-slate-300"><option value="NONE">無</option><option value="PYRAMID">跌幅金字塔</option><option value="TECHNICAL">技術指標</option><option value="YIELD_MACRO">殖利率/總經</option></select>
+                            </div>
+                            <div className="flex items-center justify-between">
+                              <span className="text-[10px] text-slate-400">加碼 2</span>
+                              <select value={addon2Logic} onChange={(e) => handleSettingChange(row['標的'], 'addon2', e.target.value)} className="text-[10px] px-2 py-0.5 rounded border border-slate-600 bg-slate-900 text-slate-300"><option value="NONE">無 (None)</option><option value="PYRAMID">跌幅金字塔</option><option value="TECHNICAL">技術指標</option><option value="YIELD_MACRO">殖利率/總經</option></select>
+                            </div>
+                          </div>
+
+                          {cloudRep?.summary && (
+                            <div className="text-[11px] text-slate-300 bg-slate-800/70 p-2 rounded border border-slate-700/70 line-clamp-2">
+                              <span className="text-blue-300 font-semibold mr-1">[{signal || 'HOLD'}]</span>{cloudRep.summary}
+                            </div>
+                          )}
+
+                          <div className="flex items-center justify-between gap-2 pt-1">
+                            <button
+                              onClick={() => { setSelectedHistorySymbol(row['標的']); setTimeframe('1y_1d'); setActiveTab('history'); }}
+                              className="flex-1 py-1.5 rounded bg-blue-600/80 hover:bg-blue-600 text-white text-xs font-medium flex items-center justify-center gap-1"
+                            >
+                              <LineIcon className="w-3.5 h-3.5" />查看走勢 / AI分析
+                            </button>
+                            <button
+                              onClick={() => handleRemoveWatchlistItem(row['標的'])}
+                              className="px-3 py-1.5 rounded bg-rose-950/70 hover:bg-rose-900 border border-rose-500/40 text-rose-300 text-xs flex items-center gap-1"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />移除
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* 桌機版觀察表格 */}
+                  <div className="hidden md:block overflow-x-auto rounded-lg border border-slate-700">
+                    <table className="min-w-full divide-y divide-slate-700">
+                      <thead className="bg-slate-900/70">
+                        <tr>
+                          <th className="px-4 py-2.5 text-left text-xs font-medium text-slate-400">觀察標的</th>
+                          <th className="px-4 py-2.5 text-left text-xs font-medium text-slate-400">名稱 / 類別</th>
+                          <th className="px-4 py-2.5 text-left text-xs font-medium text-slate-400">策略類型與設定</th>
+                          <th className="px-4 py-2.5 text-right text-xs font-medium text-slate-400">即時現價 / 漲跌</th>
+                          <th className="px-4 py-2.5 text-left text-xs font-medium text-slate-400">AI 投資評估摘要</th>
+                          <th className="px-4 py-2.5 text-right text-xs font-medium text-slate-400">操作</th>
+                        </tr>
+                      </thead>
+                      <tbody className="bg-slate-800/70 divide-y divide-slate-700">
+                        {watchlistHoldings.map((row) => {
+                          const signal = aiSignals[row['標的']];
+                          const pureCode = getPureCode(row['標的']);
+                          const cloudRep = cloudReports[row['標的']] || cloudReports[pureCode];
+                          const settings = investmentSettings[row['標的']] || { type: 'CORE', isDCA: false, addon: 'PYRAMID', addon2: 'NONE', autoAnalyze: true };
+                          const profileId = resolveStrategyProfile(row['標的'], row['名稱'], row['類別'], settings);
+                          const profileMeta = STRATEGY_PROFILES[profileId];
+                          const isDCA = settings.isDCA;
+                          const addonLogic = settings.addon;
+                          const addon2Logic = settings.addon2;
+                          const autoAnalyze = settings.autoAnalyze !== false;
+                          return (
+                            <tr key={row['標的']} className="hover:bg-slate-700/40 transition-colors">
+                              <td className="px-4 py-3 whitespace-nowrap">
+                                <div className="flex items-center gap-1.5">
+                                  {signal?.includes('ADD') && <div className="w-2 h-2 rounded-full bg-green-500 animate-pulse" title="AI建議: 評估進場" />}
+                                  {signal === 'HOLD' && <div className="w-2 h-2 rounded-full bg-yellow-500 animate-pulse" title="AI建議: 觀望" />}
+                                  <span className="text-sm font-bold text-white">{String(row['標的'])}</span>
+                                  {row.isRealData ? <Wifi className="w-3 h-3 text-green-500" /> : <WifiOff className="w-3 h-3 text-slate-600" />}
+                                </div>
+                                <div className="flex items-center gap-1.5 mt-1">
+                                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-cyan-950/70 border border-cyan-500/40 text-cyan-300">觀察中</span>
+                                  {row.isAlreadyHeld && <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-950/70 border border-emerald-500/40 text-emerald-300">已轉持倉</span>}
+                                </div>
+                              </td>
+                              <td className="px-4 py-3 whitespace-nowrap">
+                                <div className="text-sm text-slate-200">{String(row['名稱'])}</div>
+                                <span className={`inline-flex items-center px-2 py-0.5 rounded text-xs font-medium mt-1 ${CATEGORY_STYLES[row['類別']]?.badge || CATEGORY_STYLES['default'].badge}`}>{String(row['類別'])}</span>
+                              </td>
+                              <td className="px-4 py-3 whitespace-nowrap">
+                                <div className="flex flex-col space-y-1">
+                                  <div className="flex items-center space-x-1.5">
+                                    <select value={profileId} onChange={(e) => handleSettingChange(row['標的'], 'profile', e.target.value)} className={`text-[10px] px-2 py-0.5 rounded border focus:outline-none cursor-pointer bg-slate-800 ${profileMeta.color} ${profileMeta.border}`}>
+                                      <option value="MARKET_CORE">市值型核心</option>
+                                      <option value="BOND_CORE">債券型核心</option>
+                                      <option value="THEME_SATELLITE">主題型衛星</option>
+                                    </select>
+                                    <button onClick={() => handleSettingChange(row['標的'], 'isDCA', !isDCA)} className={`px-2 py-0.5 rounded text-[10px] border transition-colors ${isDCA ? 'bg-green-900/50 border-green-500 text-green-400' : 'bg-slate-800 border-slate-600 text-slate-500'}`}>{isDCA ? 'DCA:ON' : 'DCA:OFF'}</button>
+                                    <button onClick={() => handleSettingChange(row['標的'], 'autoAnalyze', !autoAnalyze)} className={`px-2 py-0.5 rounded text-[10px] border transition-colors flex items-center ${autoAnalyze ? 'bg-purple-900/50 border-purple-500 text-purple-300' : 'bg-slate-800 border-slate-600 text-slate-500'}`}><Bot className="w-2.5 h-2.5 mr-1" />{autoAnalyze ? '自動:ON' : '自動:OFF'}</button>
+                                  </div>
+                                  <div className="flex items-center space-x-1 pt-1 border-t border-slate-700/50">
+                                    <span className="text-[10px] text-slate-500 w-8">加碼1:</span>
+                                    <select value={addonLogic} onChange={(e) => handleSettingChange(row['標的'], 'addon', e.target.value)} className="text-[10px] px-1 py-0.5 rounded border border-slate-600 bg-slate-800 text-slate-300 flex-1"><option value="NONE">無</option><option value="PYRAMID">跌幅金字塔</option><option value="TECHNICAL">技術指標</option><option value="YIELD_MACRO">殖利率/總經</option></select>
+                                  </div>
+                                  <div className="flex items-center space-x-1">
+                                    <span className="text-[10px] text-slate-500 w-8">加碼2:</span>
+                                    <select value={addon2Logic} onChange={(e) => handleSettingChange(row['標的'], 'addon2', e.target.value)} className="text-[10px] px-2 py-0.5 rounded border border-slate-600 bg-slate-800 text-slate-300 flex-1"><option value="NONE">無 (None)</option><option value="PYRAMID">跌幅金字塔</option><option value="TECHNICAL">技術指標</option><option value="YIELD_MACRO">殖利率/總經</option></select>
+                                  </div>
+                                </div>
+                              </td>
+                              <td className="px-4 py-3 whitespace-nowrap text-right">
+                                <div className="text-sm font-bold font-mono text-yellow-400">
+                                  {row.isRealData ? `${row.isUS ? '$' : ''}${formatPrice(row.currentPriceRaw)}` : '--'}
+                                </div>
+                                {row.changePct != null && (
+                                  <div className={`text-[11px] font-mono ${row.changePct >= 0 ? 'text-red-400' : 'text-green-400'}`}>
+                                    {row.changePct >= 0 ? '+' : ''}{formatPercent(row.changePct)}
+                                  </div>
+                                )}
+                                <div className="text-[10px] text-slate-500">{row.priceSource ? `[${row.priceSource}] ` : ''}{String(row.priceDate || '')}</div>
+                              </td>
+                              <td className="px-4 py-3 max-w-xs">
+                                {cloudRep ? (
+                                  <div className="space-y-1">
+                                    <div className="flex items-center gap-1.5 text-[10px] text-blue-300">
+                                      <Cloud className="w-3 h-3 shrink-0" />
+                                      <span>{cloudRep.time || '最新'}</span>
+                                      <span className={`px-1.5 py-0.5 rounded font-bold ${signal?.includes('ADD') ? 'bg-green-900/60 text-green-300' : 'bg-amber-900/60 text-amber-300'}`}>{signal || 'HOLD'}</span>
+                                    </div>
+                                    <p className="text-xs text-slate-300 line-clamp-2">{cloudRep.summary}</p>
+                                  </div>
+                                ) : (
+                                  <span className="text-xs text-slate-500">尚未分析（可點擊右側按鈕或待雲端排程）</span>
+                                )}
+                              </td>
+                              <td className="px-4 py-3 whitespace-nowrap text-right">
+                                <div className="flex items-center justify-end gap-2">
+                                  <button
+                                    onClick={() => { setSelectedHistorySymbol(row['標的']); setTimeframe('1y_1d'); setActiveTab('history'); }}
+                                    className="px-2.5 py-1.5 rounded bg-blue-600/80 hover:bg-blue-600 text-white text-xs font-medium flex items-center gap-1"
+                                  >
+                                    <LineIcon className="w-3.5 h-3.5" />走勢 / AI
+                                  </button>
+                                  <button
+                                    onClick={() => handleRemoveWatchlistItem(row['標的'])}
+                                    className="p-1.5 rounded bg-rose-950/70 hover:bg-rose-900 border border-rose-500/40 text-rose-300"
+                                    title="移出觀察名單"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
+              )}
             </div>
           </div>
         )}
