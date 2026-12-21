@@ -15,19 +15,16 @@ import {
 } from 'lucide-react';
 
 /**
- * Alpha 投資戰情室 - 雲端自動 AI 分析引擎 (V58 帳本閉環與波段狀態機完整版)
+ * Alpha 投資戰情室 - 雲端自動 AI 分析引擎 (V58.1 帳本閉環與波段狀態機完整版)
  *
- * [V58 核心升級與功能總覽]
- * 1. 帳本閉環 (移動加權平均成本)：
- *    - 支援「方向」欄位 (買入/減碼/出清)、負股數扣減與策略關鍵字自動辨識，100% 向下相容舊表。
- *    - 按日期時序重播每筆交易 (同日先買後賣)，精確計算剩餘股數、移動加權平均成本與累計已實現損益。
- *    - 減碼/出清紀錄不計入當月加碼次數，亦不影響當月最高買價鐵律。
- * 2. 波段狀態機與自動重置：
- *    - 追蹤本波段建倉起算日 (waveStartDate)；一旦出清歸零 (shares <= 0)，自動重置 waveStartDate、波段高點與鎖利執行狀態。
- *    - 空手部位 (hasPosition === false) 自動停用停損/鎖利護欄並攔截任何誤判之 REDUCE / SELL_ALL。
- * 3. 鎖利第一層 / 第二層防重複觸發：
- *    - 自動偵測帳本策略關鍵字 (如 鎖利1/減碼25%/鎖利2/減碼50%) 並結合雲端手動標記 (SET_TRAILING_EXEC)。
- *    - 第一層 (+20% 減碼 25%) 或第二層 (+35% 減碼 50%) 一旦標記已執行，本波段不再重複強制觸發 REDUCE。
+ * [V58.1 核心升級]
+ * 1. 程式級出場執行計畫引擎 (buildExitExecutionPlanForGas)：
+ *    - 依據剩餘股數 (shares)、台美股最小交易單位 (台股整數股 / 美股支援小數股) 與各項風控防線，預先精算每層停利與停損之「明確觸發價 (收盤價/現價 >= 或 <=)」及「明確賣出股數與剩餘股數」。
+ *    - 涵蓋：第一層鎖利 (+20% 減碼 25%)、第二層鎖利 (+35% 減碼 50%)、第三層鎖利 (+35% 全數出清 100%)、20日 ATR 通道停損 (100%)、衛星硬停損與波段崩壞 (100%)、一般逢高減碼再平衡 (核心 20% / 衛星 25%，限昨收以上賣出)。
+ * 2. AI 提示詞強制量化輸出：
+ *    - 將精算好的「停利／停損執行指令清單」直接注入提示詞，嚴禁模型自行亂算股數；並強制要求 [SUMMARY] 與 [DETAIL] 在給出停利/停損/減碼建議時，必須寫出明確價格條件 (以上或以下) 與賣出股數。
+ * 3. 14 層護欄強制補齊執行指令：
+ *    - 凡最終燈號為 SELL_ALL 或 REDUCE（包含程式強制覆寫與 AI 共識決議），皆自動於簡評前段標註標準化【執行指令：觸發價條件 ＋ 明確賣出股數 ＋ 剩餘股數】，杜絕漏寫或算錯。
  * 4. 承襲 V57.2 全部功能：
  *    - 三類標的差異化策略 (市值型核心 / 債券型核心 / 主題型衛星) ＋ 舊版 THEMATIC_SATELLITE 自動轉換。
  *    - 右側確認純 K 線偵測 ＋ 10Y 殖利率 ROC 遲滯狀態機 ＋ 動態利差補償 ＋ 20日 ATR 通道停損 (常態 2.5x / 高利率 2.0x)。
@@ -241,6 +238,112 @@ const normalizeDateStr = (raw) => {
 };
 
 const SHARE_EPSILON = 1e-6;
+const calcSellShares = (totalShares, ratio, isUS = false) => {
+  const total = Number(totalShares) || 0;
+  if (total <= SHARE_EPSILON || ratio <= 0) return 0;
+  if (ratio >= 0.999) {
+    return isUS ? parseFloat(total.toFixed(4)) : Math.round(total);
+  }
+  if (isUS) {
+    const raw = parseFloat((total * ratio).toFixed(4));
+    return Math.min(parseFloat(total.toFixed(4)), raw > 0 ? raw : parseFloat(total.toFixed(4)));
+  }
+  const intTotal = Math.round(total);
+  if (intTotal <= 1) return intTotal;
+  return Math.min(intTotal, Math.max(1, Math.round(intTotal * ratio)));
+};
+
+const formatSharesText = (shares, isUS = false) => {
+  const val = Number(shares) || 0;
+  if (val <= SHARE_EPSILON) return '0股';
+  if (isUS) {
+    return `${parseFloat(val.toFixed(4)).toLocaleString('en-US', { maximumFractionDigits: 4 })}股`;
+  }
+  return `${Math.round(val).toLocaleString('en-US')}股`;
+};
+
+const buildExitExecutionPlan = ({
+  hasPosition, shares = 0, isUS = false, isCore = true, isThemeSatellite = false,
+  avgCost = 0, currentPrice = 0, prevClose = 0, ma60 = null, bbu = null,
+  hardStopThreshold = -15, recentPeak60d = 0, drawdown60dPct = 0, unrealizedRoiPct = null,
+  atrEntryStopPrice = null, atrChannelStopPrice = null
+}) => {
+  const totalShares = hasPosition ? (Number(shares) || 0) : 0;
+  const effectivePrevClose = (prevClose != null && prevClose > 0) ? Number(prevClose) : currentPrice;
+  const generalReducePct = isCore ? 20 : 25;
+
+  const sellSharesAll = hasPosition ? calcSellShares(totalShares, 1.0, isUS) : 0;
+  const sellSharesTier1 = hasPosition ? calcSellShares(totalShares, 0.25, isUS) : 0;
+  const sellSharesTier2 = hasPosition ? calcSellShares(totalShares, 0.50, isUS) : 0;
+  const sellSharesGeneral = hasPosition ? calcSellShares(totalShares, generalReducePct / 100, isUS) : 0;
+
+  const remainAfterTier1 = Math.max(0, totalShares - sellSharesTier1);
+  const remainAfterTier2 = Math.max(0, totalShares - sellSharesTier2);
+  const remainAfterGeneral = Math.max(0, totalShares - sellSharesGeneral);
+
+  const hardStopPrice = (hasPosition && avgCost > 0) ? avgCost * (1 + hardStopThreshold / 100) : null;
+  const drawdown20Price = (hasPosition && recentPeak60d > 0) ? recentPeak60d * 0.80 : null;
+  const validMa60 = (ma60 != null && ma60 > 0) ? Number(ma60) : null;
+  const validBbu = (bbu != null && bbu > 0) ? Number(bbu) : null;
+
+  const hardStopEffectivePrice = (hardStopPrice !== null && validMa60 !== null) ? Math.min(hardStopPrice, validMa60) : hardStopPrice;
+  const drawdown20EffectivePrice = (drawdown20Price !== null && validMa60 !== null) ? Math.min(drawdown20Price, validMa60) : drawdown20Price;
+
+  let activeEmergencyTriggerPrice = hardStopEffectivePrice;
+  let activeEmergencyReason = `成本${hardStopThreshold}%硬停損`;
+  if (hasPosition && !isCore) {
+    const hitHard = (unrealizedRoiPct !== null && unrealizedRoiPct <= hardStopThreshold && validMa60 !== null && currentPrice < validMa60);
+    const hitDD20 = (drawdown60dPct <= -20 && validMa60 !== null && currentPrice < validMa60);
+    if (hitHard) {
+      activeEmergencyTriggerPrice = hardStopEffectivePrice;
+      activeEmergencyReason = `成本${hardStopThreshold}%硬停損且破MA60`;
+    } else if (hitDD20) {
+      activeEmergencyTriggerPrice = drawdown20EffectivePrice;
+      activeEmergencyReason = `近60日回落-20%且破MA60`;
+    } else if (hardStopEffectivePrice !== null && drawdown20EffectivePrice !== null) {
+      activeEmergencyTriggerPrice = Math.max(hardStopEffectivePrice, drawdown20EffectivePrice);
+    } else {
+      activeEmergencyTriggerPrice = hardStopEffectivePrice || drawdown20EffectivePrice;
+    }
+  }
+
+  let activeAtrTriggerPrice = atrEntryStopPrice;
+  let activeAtrReason = '成本ATR停損價';
+  if (hasPosition && isThemeSatellite) {
+    const hitEntry = atrEntryStopPrice !== null && currentPrice <= atrEntryStopPrice;
+    const hitChannel = atrChannelStopPrice !== null && currentPrice <= atrChannelStopPrice && unrealizedRoiPct !== null && unrealizedRoiPct < 10;
+    if (hitEntry) {
+      activeAtrTriggerPrice = atrEntryStopPrice;
+      activeAtrReason = '成本ATR停損價';
+    } else if (hitChannel) {
+      activeAtrTriggerPrice = atrChannelStopPrice;
+      activeAtrReason = '波段ATR通道停損價';
+    } else if (atrEntryStopPrice !== null && atrChannelStopPrice !== null && unrealizedRoiPct !== null && unrealizedRoiPct < 10) {
+      activeAtrTriggerPrice = Math.max(atrEntryStopPrice, atrChannelStopPrice);
+      activeAtrReason = activeAtrTriggerPrice === atrChannelStopPrice ? '波段ATR通道停損價' : '成本ATR停損價';
+    }
+  }
+
+  const generalReduceMinPrice = effectivePrevClose;
+  const generalReduceRefHighPrice = (validBbu !== null && validBbu > effectivePrevClose) ? validBbu : null;
+
+  return {
+    hasPosition, isUS, totalShares,
+    totalSharesText: formatSharesText(totalShares, isUS),
+    sellSharesAll, sellAllText: formatSharesText(sellSharesAll, isUS),
+    sellSharesTier1, sellTier1Text: formatSharesText(sellSharesTier1, isUS),
+    remainAfterTier1, remainAfterTier1Text: formatSharesText(remainAfterTier1, isUS),
+    sellSharesTier2, sellTier2Text: formatSharesText(sellSharesTier2, isUS),
+    remainAfterTier2, remainAfterTier2Text: formatSharesText(remainAfterTier2, isUS),
+    generalReducePct, sellSharesGeneral, sellGeneralText: formatSharesText(sellSharesGeneral, isUS),
+    remainAfterGeneral, remainAfterGeneralText: formatSharesText(remainAfterGeneral, isUS),
+    hardStopPrice, hardStopEffectivePrice,
+    drawdown20Price, drawdown20EffectivePrice,
+    activeEmergencyTriggerPrice, activeEmergencyReason,
+    activeAtrTriggerPrice, activeAtrReason,
+    generalReduceMinPrice, generalReduceRefHighPrice
+  };
+};
 
 const parseTradeDirection = (rawDirection, rawShares, rawStrategy) => {
   const dirText = String(rawDirection || '').trim().toUpperCase();
@@ -765,7 +868,8 @@ const evaluateRightSideConfirmation = ({ chartData = [], s1ThresholdPct = 5, per
 
 const evaluatePositionRiskControls = ({
   currentPrice, avgCost, ma60, atr20 = null, chartData = [],
-  hasPosition = true, waveStartDate = null, earliestBuyDate = null,
+  hasPosition = true, shares = 0, isUS = false, prevClose = null, bbu = null,
+  waveStartDate = null, earliestBuyDate = null,
   latestBuyDate = null, lastClearedDate = null, us10YVal = null,
   isCore = true, profileId = null, macroData = null,
   prevYieldRocPaused = false, persistedRightSideState = null,
@@ -865,9 +969,21 @@ const evaluatePositionRiskControls = ({
     chartData, s1ThresholdPct, persistedState: persistedRightSideState, latestBuyDate, lastClearedDate
   });
 
+  const latestBar = chartData.length > 0 ? chartData[chartData.length - 1] : null;
+  const prevBar = chartData.length > 1 ? chartData[chartData.length - 2] : latestBar;
+  const resolvedPrevClose = (prevClose != null && prevClose > 0) ? Number(prevClose) : (prevBar?.close ?? currentPrice);
+  const resolvedBbu = (bbu != null && bbu > 0) ? Number(bbu) : (latestBar?.BBU ?? null);
+
+  const exitPlan = buildExitExecutionPlan({
+    hasPosition, shares, isUS, isCore: effectiveIsCore, isThemeSatellite,
+    avgCost: effectiveAvgCost, currentPrice, prevClose: resolvedPrevClose,
+    ma60, bbu: resolvedBbu, hardStopThreshold, recentPeak60d,
+    drawdown60dPct, unrealizedRoiPct, atrEntryStopPrice, atrChannelStopPrice
+  });
+
   return {
     profileId: effectiveProfileId, profileMeta, isCore: effectiveIsCore, isThemeSatellite,
-    hasPosition, waveStartDate: effectiveWaveStart, lastClearedDate: lastClearedDate || '',
+    hasPosition, shares: hasPosition ? shares : 0, isUS, waveStartDate: effectiveWaveStart, lastClearedDate: lastClearedDate || '',
     us10YVal: parsed10Y, isHighRateEnv, hardStopThreshold, belowMA60, isAddOnFrozen,
     unrealizedRoiPct, recentPeak60d, drawdown60dPct, wavePeakPrice, peakRoiPct, waveDrawdownPct,
     atr20: latestAtr, atr20Pct, atrStopMultiplier, atrEntryStopPrice, atrChannelStopPrice, isAtrStopTriggered,
@@ -875,7 +991,7 @@ const evaluatePositionRiskControls = ({
     tier1AlreadyDone, tier1ExecutedDate, isTrailingStopReduce25,
     isTrailingStopArmed, trailingArmPrice, trailingReducePrice, trailingExitAllPrice,
     tier2AlreadyDone, tier2ExecutedDate, isTrailingStopReduce50, isTrailingStopExitAll,
-    isEmergencyExit, sizingInfo, rightSide
+    isEmergencyExit, sizingInfo, rightSide, exitPlan
   };
 };
 
@@ -2901,6 +3017,10 @@ ${macroContextStr}
         atr20: latest.ATR20,
         chartData: data,
         hasPosition: ledgerState ? ledgerState.hasPosition : Boolean(assetInfo?.shares > 0),
+        shares: ledgerState?.shares ?? assetInfo?.shares ?? 0,
+        isUS: assetInfo ? Boolean(assetInfo.isUS) : isUsAsset(symbol),
+        prevClose,
+        bbu: latest.BBU ?? null,
         waveStartDate: ledgerState?.waveStartDate || null,
         latestBuyDate: ledgerState?.lastBuyDate || null,
         lastClearedDate: ledgerState?.lastClearedDate || null,
@@ -2940,6 +3060,24 @@ ${macroContextStr}
         ? `\n- 主題型衛星 20日 ATR 動態波幅通道停損：ATR(20)=${atr20 != null ? formatPrice(atr20) : '無'} (${atr20Pct != null ? atr20Pct.toFixed(2) + '%' : '--'})｜成本停損價(avgCost - ${rc.atrStopMultiplier}×ATR20)=${atrEntryStopPrice != null ? formatPrice(atrEntryStopPrice) : '無'}｜波段通道參考(wavePeak - ${rc.atrStopMultiplier}×ATR20)=${atrChannelStopPrice != null ? formatPrice(atrChannelStopPrice) : '無'}。`
         : '';
       const holdingContext = `持倉現況：標的策略類型=${profileMeta.label}、平均成本=${avgCost > 0 ? formatPrice(avgCost) : '無'}、未實現報酬率=${unrealizedRoiPct !== null ? (unrealizedRoiPct >= 0 ? '+' : '') + unrealizedRoiPct.toFixed(2) + '%' : '無'}、波段最高價=${wavePeakPrice > 0 ? formatPrice(wavePeakPrice) : '無'}(距高點回撤${waveDrawdownPct.toFixed(2)}%)、近60日高點=${recentPeak60d > 0 ? formatPrice(recentPeak60d) : '無'}(回落${drawdown60dPct.toFixed(2)}%)、月線乖離=${bias20Pct !== null ? (bias20Pct >= 0 ? '+' : '') + bias20Pct.toFixed(2) + '%' : '無'}、季線狀態=${belowMA60 ? '已跌破MA60' : '站穩MA60之上'}。${atrContextText}\n階梯式移動鎖利狀態：${trailingStatusText}。`;
+	  const ep = rc.exitPlan;
+      const fmtOptP = (v) => (v != null && !isNaN(v)) ? formatPrice(v) : '--';
+      const exitExecutionPrompt = !rc.hasPosition
+        ? `【停利／停損出場執行規格】：目前空手 (0股)，無可賣出部位，禁止輸出 REDUCE 或 SELL_ALL。`
+        : [
+            `【停利／停損明確賣出價位與股數清單 (程式精算，目前持有 ${ep.totalSharesText}，請嚴格引用以下數字，禁止自行估算股數)】：`,
+            `- 一般逢高停利/再平衡減碼 (${ep.generalReducePct}%)：限「現價/收盤價 >= ${fmtOptP(ep.generalReduceMinPrice)} (昨收) 以上」賣出 ${ep.sellGeneralText}（賣出後剩餘 ${ep.remainAfterGeneralText}）${ep.generalReduceRefHighPrice ? `；過熱壓力參考布林上軌 >= ${fmtOptP(ep.generalReduceRefHighPrice)}` : ''}。`,
+            ...(isThemeSatellite ? [
+              `- 停利第一層 (+20% 啟動價 ${fmtOptP(rc.trailingTier1ArmPrice)})：啟動後當「收盤價/現價 <= ${fmtOptP(trailingTier1ReducePrice)}」賣出 ${ep.sellTier1Text} (25%，剩餘 ${ep.remainAfterTier1Text})${rc.tier1AlreadyDone ? '【本波段已執行，勿重複觸發】' : ''}。`
+            ] : []),
+            `- 停利第二層 (+35% 啟動價 ${fmtOptP(rc.trailingArmPrice)})：啟動後當「收盤價/現價 <= ${fmtOptP(trailingReducePrice)}」賣出 ${ep.sellTier2Text} (50%，剩餘 ${ep.remainAfterTier2Text})${rc.tier2AlreadyDone ? '【本波段已執行，勿重複觸發】' : ''}。`,
+            `- 停利第三層 (+35% 啟動價 ${fmtOptP(rc.trailingArmPrice)})：啟動後當「收盤價/現價 <= ${fmtOptP(trailingExitAllPrice)}」賣出全部 ${ep.sellAllText} (100% 全數出清)。`,
+            ...(isThemeSatellite ? [
+              `- ATR 動態通道停損 (${rc.atrStopMultiplier}×ATR20)：未進鎖利層前，當「收盤價/現價 <= ${fmtOptP(ep.activeAtrTriggerPrice)} (${ep.activeAtrReason})」賣出全部 ${ep.sellAllText} (100% 全數出清)。`,
+              `- 硬停損/波段崩壞：當「收盤價 <= ${fmtOptP(ep.hardStopEffectivePrice)} (成本${hardStopThreshold}%=${fmtOptP(ep.hardStopPrice)} 且破MA60=${fmtOptP(latest.MA60)})」或「收盤價 <= ${fmtOptP(ep.drawdown20EffectivePrice)} (60日高點-20%=${fmtOptP(ep.drawdown20Price)} 且破MA60)」時，賣出全部 ${ep.sellAllText} (100% 全數出清)。`
+            ] : []),
+            `※ 輸出規範：若給出 REDUCE 或 SELL_ALL，[SUMMARY] 與 [DETAIL] 必須明確寫出「收盤價/現價 >= 或 <= 某價位賣出多少股（及剩餘股數）」；即使建議 HOLD/ADD，亦請於 [DETAIL] 列出上述停利/停損價位與對應股數。`
+          ].join('\n');
       const rightSideRulePrompt = `【右側確認 (全標的適用)】：
 - 規則：近日跌幅達標(-${adjustedTiers[0]}%)後，首次出現「單日不破前低且收紅 K」或「站上 MA5」。
 - 目前狀態：${rightSide.status === 'CONFIRMED_BUY' ? `✅ 今日首次觸發右側確認買進！(波段觸發日=${rightSide.triggerDate}、確認訊號=${rightSide.confirmReasons.join(' + ')})` : rightSide.status === 'WAITING' ? `⏳ 近日跌幅已達標(${rightSide.triggerDate}，回撤${rightSide.triggerDrawdownPct.toFixed(2)}%)，尚未出現首次不破底收紅 K 或站上 MA5，嚴禁提前左側接刀` : rightSide.status === 'ALREADY_TRIGGERED' ? `ℹ️ 本波首次右側訊號已於 ${rightSide.firstConfirmDate} 出現過，今日非首次訊號，避免重複追價` : `一般觀察中 (距近60日高點回撤 ${rightSide.currentDrawdownPct.toFixed(2)}%，未達 S1 -${adjustedTiers[0]}%)`}。`;
@@ -3032,6 +3170,7 @@ ${macroContextStr}
 當前最新技術面、持倉與總經環境參考：
 最新K線日期:${dataDate} 昨收:${formatPrice(prevClose)} 現價:${formatPrice(currentPrice)}
 ${holdingContext}
+${exitExecutionPrompt}
 數據：${keyMetrics}
 ${macroContextStr}
 ${dashboardRulePrompt}
@@ -3045,8 +3184,8 @@ ${exitRules}
 ${priceRuleNote}${addOnConstraint}
 ${signalRules}
 嚴格格式輸出(無Markdown)：
-[SUMMARY] (50字策略回測簡評與當下建議，須說明策略類型與總經濾網影響)
-[DETAIL] (詳細回測分析報告，須明確說明景氣儀表板、殖利率ROC、利差補償與右側確認狀態對本次決策之影響)
+[SUMMARY] (60字策略回測簡評與當下建議；若建議 REDUCE 或 SELL_ALL，必須明確寫出「收盤價/現價 >= 或 <= 某價位賣出多少股」)
+[DETAIL] (詳細回測分析報告，須說明總經濾網、右側確認狀態，並單獨列出「停利/停損明確賣出價位條件與賣出股數」)
 [SIGNAL] (僅輸出 ${allowedSignals} 之一)`;
       } else {
         prompt = `角色：專業股票研究與技術分析師。深度分析 ${symbol}(${stockName})(${assetType} / ${profileMeta.label})。
@@ -3055,6 +3194,7 @@ ${signalRules}
 投資定位：${classLabel}。模式：${dcaStrategy}
 最新K線日期:${dataDate} 昨收:${formatPrice(prevClose)} 現價:${formatPrice(currentPrice)}
 ${holdingContext}
+${exitExecutionPrompt}
 數據：${keyMetrics}
 ${macroContextStr}
 ${dashboardRulePrompt}
@@ -3074,8 +3214,8 @@ ${priceRuleNote}${addOnConstraint}
 整理近期影響［${symbol} (${stockName}) / ${category}］的重要新聞（發生什麼事、為何關注、短/長期影響、影響財務指標、隱含假設）。
 ${signalRules}
 嚴格格式輸出(無Markdown)：
-[SUMMARY] (50字綜合趨勢簡評，須點出景氣儀表板、ROC/利差濾網與右側確認影響)
-[DETAIL] (包含上述三大維度的完整詳細分析報告)
+[SUMMARY] (60字綜合趨勢簡評，點出景氣儀表板、ROC/利差與右側確認影響；若建議 REDUCE 或 SELL_ALL，必須明確寫出「收盤價/現價 >= 或 <= 某價位賣出多少股」)
+[DETAIL] (包含上述三大維度的完整詳細分析報告，並單獨列明「停利/停損明確賣出價位條件(以上或以下)與建議賣出股數」)
 [SIGNAL] (僅輸出 ${allowedSignals} 之一)`;
       }
       try {
@@ -3101,29 +3241,35 @@ ${signalRules}
         const blockAddByPrice = currentPrice >= prevClose && !isRightSideConfirmedBuy;
         const blockReduceByPrice = currentPrice < prevClose;
         const blockAddByRule = (addOnCountThisMonth >= 2) || (maxPriceThisMonth > 0 && currentPrice > maxPriceThisMonth);
+        let hasExplicitExitDirective = false;
 		if (!rc.hasPosition && (finalResult.signal === 'REDUCE' || finalResult.signal === 'SELL_ALL')) {
             finalResult.signal = 'HOLD';
             finalResult.summary = "【系統防呆攔截】目前無剩餘持股(已出清歸零)，攔截賣出訊號轉為空手觀望。 " + finalResult.summary;
             majoritySignal = 'HOLD';
         } else if (isTrailingStopExitAll) {
             finalResult.signal = 'SELL_ALL';
-            finalResult.summary = `【階梯鎖利第三層強制出清】波段最高曾賺 +${peakRoiPct.toFixed(1)}%(>=35%)，現自高點(${formatPrice(wavePeakPrice)})回撤 ${Math.abs(waveDrawdownPct).toFixed(1)}%(>=18%)，強制全數出清！ ` + finalResult.summary;
+            hasExplicitExitDirective = true;
+            finalResult.summary = `【停利出清指令｜收盤價/現價 <= ${fmtOptP(trailingExitAllPrice)} 賣出全部 ${ep.sellAllText} (100%)】波段最高曾賺 +${peakRoiPct.toFixed(1)}%(>=35%)，自高點(${fmtOptP(wavePeakPrice)})回撤 ${Math.abs(waveDrawdownPct).toFixed(1)}%(>=18%)，觸發階梯鎖利第三層！ ` + finalResult.summary;
             majoritySignal = 'SELL_ALL';
         } else if (isEmergencyExit) {
             finalResult.signal = 'SELL_ALL';
-            finalResult.summary = `【系統風控強制出清】衛星資產觸及${isHighRateEnv ? '高利率縮窄(-12%)' : '硬停損(-15%)'}防線，強制建議全數出清！ ` + finalResult.summary;
+            hasExplicitExitDirective = true;
+            finalResult.summary = `【停損出清指令｜收盤價 <= ${fmtOptP(ep.activeEmergencyTriggerPrice)} (${ep.activeEmergencyReason}) 賣出全部 ${ep.sellAllText} (100%)】衛星資產觸及強制停損防線！ ` + finalResult.summary;
             majoritySignal = 'SELL_ALL';
         } else if (isAtrStopTriggered) {
             finalResult.signal = 'SELL_ALL';
-            finalResult.summary = `【ATR動態波幅通道停損】主題衛星跌破 20日 ATR 通道停損價(${formatPrice(atrEntryStopPrice || atrChannelStopPrice)}｜${rc.atrStopMultiplier}×ATR20)，強制建議全數出清！ ` + finalResult.summary;
+            hasExplicitExitDirective = true;
+            finalResult.summary = `【ATR停損出清指令｜收盤價/現價 <= ${fmtOptP(ep.activeAtrTriggerPrice)} (${rc.atrStopMultiplier}×ATR20) 賣出全部 ${ep.sellAllText} (100%)】主題衛星跌破20日ATR動態波幅通道！ ` + finalResult.summary;
             majoritySignal = 'SELL_ALL';
         } else if (isTrailingStopReduce50) {
             finalResult.signal = 'REDUCE';
-            finalResult.summary = `【階梯鎖利第二層強制減碼50%】波段最高曾賺 +${peakRoiPct.toFixed(1)}%(>=35%)，現自高點(${formatPrice(wavePeakPrice)})回撤 ${Math.abs(waveDrawdownPct).toFixed(1)}%(>=12%)，強制減碼50%！ ` + finalResult.summary;
+            hasExplicitExitDirective = true;
+            finalResult.summary = `【停利減碼指令｜收盤價/現價 <= ${fmtOptP(trailingReducePrice)} 賣出 ${ep.sellTier2Text} (50%，剩餘 ${ep.remainAfterTier2Text})】波段最高曾賺 +${peakRoiPct.toFixed(1)}%(>=35%)，自高點(${fmtOptP(wavePeakPrice)})回撤 ${Math.abs(waveDrawdownPct).toFixed(1)}%(>=12%)，觸發階梯鎖利第二層！ ` + finalResult.summary;
             majoritySignal = 'REDUCE';
         } else if (isTrailingStopReduce25) {
             finalResult.signal = 'REDUCE';
-            finalResult.summary = `【動態鎖利第一層強制減碼25%】主題衛星波段最高曾賺 +${peakRoiPct.toFixed(1)}%(>=20%)，現回撤 ${Math.abs(waveDrawdownPct).toFixed(1)}%(>=max(8%,2×ATR%)=${tier1DrawdownThreshold.toFixed(1)}%)，強制減碼25%！ ` + finalResult.summary;
+            hasExplicitExitDirective = true;
+            finalResult.summary = `【停利減碼指令｜收盤價/現價 <= ${fmtOptP(trailingTier1ReducePrice)} 賣出 ${ep.sellTier1Text} (25%，剩餘 ${ep.remainAfterTier1Text})】主題衛星波段最高曾賺 +${peakRoiPct.toFixed(1)}%(>=20%)，回撤 ${Math.abs(waveDrawdownPct).toFixed(1)}%(>=max(8%,2×ATR%)=${tier1DrawdownThreshold.toFixed(1)}%)，觸發第一層動態鎖利！ ` + finalResult.summary;
             majoritySignal = 'REDUCE';
         } else if (isCore && finalResult.signal === 'SELL_ALL') {
             if (blockReduceByPrice) {
@@ -3132,7 +3278,8 @@ ${signalRules}
                 majoritySignal = 'HOLD';
             } else {
                 finalResult.signal = 'REDUCE';
-                finalResult.summary = "【系統防呆修正】核心資產未觸發移動鎖利原則上不出清，降級為部分減碼。 " + finalResult.summary;
+                hasExplicitExitDirective = true;
+                finalResult.summary = `【逢高減碼指令｜現價/收盤價 >= ${fmtOptP(prevClose)} 以上賣出 ${ep.sellGeneralText} (${ep.generalReducePct}%，剩餘 ${ep.remainAfterGeneralText})】核心資產未觸發移動鎖利原則不出清，降級為部分減碼。 ` + finalResult.summary;
                 majoritySignal = 'REDUCE';
             }
         } else if (blockReduceByPrice && (finalResult.signal === 'REDUCE' || finalResult.signal === 'SELL_ALL')) {
@@ -3187,6 +3334,14 @@ ${signalRules}
                 finalResult.summary = "【系統防呆修正】" + finalResult.summary;
                 majoritySignal = 'ADD_BONUS';
             }
+        }
+		if (!hasExplicitExitDirective && rc.hasPosition) {
+          if (finalResult.signal === 'REDUCE') {
+            const highRefNote = ep.generalReduceRefHighPrice ? `(強勢壓力參考布林上軌 ${fmtOptP(ep.generalReduceRefHighPrice)})` : '';
+            finalResult.summary = `【逢高停利/減碼指令｜現價/收盤價 >= ${fmtOptP(ep.generalReduceMinPrice)} (昨收) 以上賣出 ${ep.sellGeneralText} (${ep.generalReducePct}%，剩餘 ${ep.remainAfterGeneralText})${highRefNote}】` + finalResult.summary;
+          } else if (finalResult.signal === 'SELL_ALL') {
+            finalResult.summary = `【出清賣出指令｜現價/收盤價 >= ${fmtOptP(ep.generalReduceMinPrice)} (昨收) 以上賣出全部 ${ep.sellAllText} (100%)】` + finalResult.summary;
+          }
         }
         if (isRightSideConfirmedBuy && finalResult.signal.includes('ADD')) {
           finalResult.summary = `【右側確認首次買進(${rightSide.confirmReasons.join('/')})｜權重${sizingWeight.toFixed(2)}x】` + finalResult.summary;
@@ -3626,6 +3781,8 @@ ${signalRules}
     const profileId = resolveStrategyProfile(selectedHistorySymbol, assetInfo?.['名稱'], assetInfo?.['類別'], settings);
     const avgCost = ledgerState?.hasPosition ? (assetInfo?.isUS ? ledgerState.avgCostRaw : ledgerState.avgCostTwd) : 0;
     const latestPt = currentChartData.length > 0 ? currentChartData[currentChartData.length - 1] : null;
+    const prevPt = currentChartData.length > 1 ? currentChartData[currentChartData.length - 2] : latestPt;
+    const prevCloseVal = etfExtraData[selectedHistorySymbol]?.prevClose ?? prevPt?.close ?? stockPrice;
     const us10YVal = macroData?.us10Y?.value ?? (usBondYields['10Y'] ? Number(usBondYields['10Y']) : null);
     return evaluatePositionRiskControls({
       currentPrice: stockPrice,
@@ -3634,6 +3791,10 @@ ${signalRules}
       atr20: latestPt?.ATR20 ?? null,
       chartData: currentChartData,
       hasPosition: ledgerState ? ledgerState.hasPosition : Boolean(assetInfo?.shares > 0),
+      shares: ledgerState?.shares ?? assetInfo?.shares ?? 0,
+      isUS: assetInfo ? Boolean(assetInfo.isUS) : isUsAsset(selectedHistorySymbol),
+      prevClose: prevCloseVal,
+      bbu: latestPt?.BBU ?? null,
       waveStartDate: ledgerState?.waveStartDate || null,
       latestBuyDate: ledgerState?.lastBuyDate || null,
       lastClearedDate: ledgerState?.lastClearedDate || null,
@@ -3688,7 +3849,7 @@ ${signalRules}
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex items-center justify-between h-16">
           <div className="flex items-center">
             <div className="bg-blue-600 p-2 rounded-lg"><TrendingUp className="h-6 w-6 text-white" /></div>
-            <span className="ml-3 text-xl font-bold tracking-wider">Alpha 投資戰情室 <span className="text-xs font-mono text-blue-400 bg-blue-950/60 px-2 py-0.5 rounded border border-blue-500/30 ml-1">V58</span></span>
+            <span className="ml-3 text-xl font-bold tracking-wider">Alpha 投資戰情室 <span className="text-xs font-mono text-blue-400 bg-blue-950/60 px-2 py-0.5 rounded border border-blue-500/30 ml-1">V58.1</span></span>
             {usdRate !== 1 && <span className="ml-4 text-xs bg-slate-700 px-2 py-1 rounded text-slate-300 flex items-center"><Globe className="w-3 h-3 mr-1"/> USD/TWD: {usdRate.toFixed(2)}</span>}
           </div>
           <div className="flex space-x-4">{['overview', 'history', 'chat', 'holdings', 'config'].map(tab => (<button key={tab} onClick={() => setActiveTab(tab)} className={`px-3 py-2 rounded-md text-sm font-medium transition-colors ${activeTab === tab ? 'bg-slate-900 text-blue-400' : 'text-slate-300 hover:bg-slate-700'}`}>{tab === 'overview' ? '資產總覽' : tab === 'history' ? '歷史走勢' : tab === 'chat' ? 'AI 助理' : tab === 'holdings' ? '持股明細' : '設定'}</button>))}</div>
@@ -4176,17 +4337,34 @@ ${signalRules}
                                   : `鎖利待命 (最高 ${currentRiskControls.peakRoiPct !== null ? `${currentRiskControls.peakRoiPct >= 0 ? '+' : ''}${currentRiskControls.peakRoiPct.toFixed(1)}%` : '--'})`}
                             </span>
                           </div>
-                          {currentRiskControls.isThemeSatellite && (
+                          {currentRiskControls.hasPosition && currentRiskControls.isThemeSatellite && (
                             <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] border-t border-slate-700/60 pt-1">
-                              <span>20日ATR停損({currentRiskControls.atrStopMultiplier}x): <b className={currentRiskControls.isAtrStopTriggered ? 'text-rose-400' : 'text-amber-300'}>{currentRiskControls.atrEntryStopPrice != null ? currentRiskControls.atrEntryStopPrice.toFixed(2) : '--'}</b> (通道:{currentRiskControls.atrChannelStopPrice != null ? currentRiskControls.atrChannelStopPrice.toFixed(2) : '--'})</span>
-                              <span>+20%減碼25%門檻: <b className="text-cyan-300">max(8%,2×ATR%)={currentRiskControls.tier1DrawdownThreshold.toFixed(1)}%</b>{currentRiskControls.isTrailingTier1Armed ? ` (${currentRiskControls.trailingTier1ReducePrice.toFixed(2)})` : ''}</span>
+                              <span>
+                                ATR停損({currentRiskControls.atrStopMultiplier}x): <b className={currentRiskControls.isAtrStopTriggered ? 'text-rose-400' : 'text-amber-300'}>≤ {currentRiskControls.exitPlan.activeAtrTriggerPrice != null ? currentRiskControls.exitPlan.activeAtrTriggerPrice.toFixed(2) : '--'}</b> (賣 {currentRiskControls.exitPlan.sellAllText})
+                              </span>
+                              <span>
+                                硬停損({currentRiskControls.hardStopThreshold}%破季線): <b className="text-rose-300">≤ {currentRiskControls.exitPlan.hardStopEffectivePrice != null ? currentRiskControls.exitPlan.hardStopEffectivePrice.toFixed(2) : '--'}</b> (賣 {currentRiskControls.exitPlan.sellAllText})
+                              </span>
+                              <span>
+                                +20%鎖利1: <b className="text-cyan-300">{currentRiskControls.isTrailingTier1Armed ? `≤ ${currentRiskControls.trailingTier1ReducePrice.toFixed(2)}` : `啟動價 ${currentRiskControls.trailingTier1ArmPrice.toFixed(2)}`}</b> (賣 {currentRiskControls.exitPlan.sellTier1Text})
+                              </span>
                             </div>
                           )}
-                          {(currentRiskControls.isTrailingStopArmed || currentRiskControls.isTrailingTier1Armed) && (
+                          {currentRiskControls.hasPosition && (currentRiskControls.isTrailingStopArmed || currentRiskControls.isTrailingTier1Armed) && (
                             <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] border-t border-slate-700/60 pt-1">
-                              <span>波段高點: <b className="text-white">{currentRiskControls.wavePeakPrice.toFixed(2)}</b></span>
-                              <span>減碼50%(-12%): <b className="text-amber-300">{currentRiskControls.trailingReducePrice.toFixed(2)}</b></span>
-                              <span>全出清(-18%): <b className="text-rose-400">{currentRiskControls.trailingExitAllPrice.toFixed(2)}</b></span>
+                              <span>波段高點: <b className="text-white">{currentRiskControls.wavePeakPrice.toFixed(2)}</b> (持 {currentRiskControls.exitPlan.totalSharesText})</span>
+                              <span>鎖利2(-12%): <b className="text-amber-300">≤ {currentRiskControls.trailingReducePrice.toFixed(2)}</b> (賣 {currentRiskControls.exitPlan.sellTier2Text})</span>
+                              <span>鎖利3(-18%): <b className="text-rose-400">≤ {currentRiskControls.trailingExitAllPrice.toFixed(2)}</b> (賣 {currentRiskControls.exitPlan.sellAllText})</span>
+                            </div>
+                          )}
+                          {currentRiskControls.hasPosition && (
+                            <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] border-t border-slate-700/60 pt-1 text-slate-300">
+                              <span>
+                                一般逢高減碼({currentRiskControls.exitPlan.generalReducePct}%): <b className="text-emerald-300">≥ {currentRiskControls.exitPlan.generalReduceMinPrice.toFixed(2)} (昨收以上)</b> 賣 {currentRiskControls.exitPlan.sellGeneralText}
+                              </span>
+                              {currentRiskControls.exitPlan.generalReduceRefHighPrice && (
+                                <span className="text-slate-400">布林上軌壓力: {currentRiskControls.exitPlan.generalReduceRefHighPrice.toFixed(2)}</span>
+                              )}
                             </div>
                           )}
 						  {currentRiskControls.hasPosition ? (
