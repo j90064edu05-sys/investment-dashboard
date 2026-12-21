@@ -3330,18 +3330,30 @@ ${macroContextStr}
       if (assetType === 'ETF' || assetType === 'BOND_ETF') keyMetrics += `\n- 淨值: ${etfData?.nav ? etfData.nav : '無'}`;
       if (assetType === 'BOND' || assetType === 'BOND_ETF' || (assetType === 'ETF' && etfData?.yield)) keyMetrics += `\n- 殖利率: ${etfData?.yield ? (etfData.yield < 1 ? etfData.yield*100 : etfData.yield).toFixed(2)+'%' : '無'}`;
       if (assetType === 'BOND' || assetType === 'BOND_ETF' || isUsAsset(symbol)) keyMetrics += `\n- 基準殖利率: ${benchmarkYield || '無'}`;
-      const allowSellAll = hasPosition && (!isCore || isTrailingStopArmed);
+	  const allowSellAll = hasPosition && (!isCore || isTrailingStopArmed);
+      const allowReduce = hasPosition;
       const addBlockedByMacro = isAddOnFrozen || regime.isYieldRocPaused;
+
+      const buildAllowedList = (buyTokens) => {
+        const out = [...buyTokens];
+        if (allowReduce) out.push('REDUCE');
+        if (allowSellAll) out.push('SELL_ALL');
+        out.push('HOLD');
+        return out.join('/');
+      };
+
+      const noBuyAllowedSignals = buildAllowedList([]);
       let dcaStrategy = "";
       let signalRules = "";
-      let allowedSignals = allowSellAll ? "ADD_ALL/ADD_BASIC/ADD_BONUS/REDUCE/SELL_ALL/HOLD" : "ADD_ALL/ADD_BASIC/ADD_BONUS/REDUCE/HOLD";
+      let allowedSignals = buildAllowedList(['ADD_ALL', 'ADD_BASIC', 'ADD_BONUS']);
       let restrictAddAll = false;
-      let addOnConstraint = `\n加碼鐵律：當月已加碼 ${addOnCountThisMonth} 次 (上限2次)，當月最高買價 ${maxPriceThisMonth > 0 ? maxPriceThisMonth.toFixed(2) : '無'}。若現價大於當月最高買價，或加碼次數已達2次，絕對禁止加碼(僅能輸出HOLD/REDUCE${allowSellAll ? '/SELL_ALL' : ''})。`;
+      let addOnConstraint = `\n加碼鐵律：當月已加碼 ${addOnCountThisMonth} 次 (上限2次)，當月最高買價 ${maxPriceThisMonth > 0 ? maxPriceThisMonth.toFixed(2) : '無'}。若現價大於當月最高買價，或加碼次數已達2次，絕對禁止加碼(僅能輸出${noBuyAllowedSignals})。`;
+
       if (isDCA && hasBoughtThisMonth) {
         restrictAddAll = true;
         allowedSignals = (addBlockedByMacro || isRightSideWaiting)
-          ? (allowSellAll ? "REDUCE/SELL_ALL/HOLD" : "REDUCE/HOLD")
-          : (allowSellAll ? "ADD_BONUS/REDUCE/SELL_ALL/HOLD" : "ADD_BONUS/REDUCE/HOLD");
+          ? buildAllowedList([])
+          : buildAllowedList(['ADD_BONUS']);
         dcaStrategy = addBlockedByMacro
           ? `3. 【定期定額 (本月已扣款｜風控暫緩/凍結加碼)】`
           : isRightSideWaiting
@@ -3350,19 +3362,20 @@ ${macroContextStr}
         signalRules = `【絕對強制規則】嚴格限制只能輸出以下之一：${allowedSignals}。`;
       } else if (isDCA) {
         if (addBlockedByMacro || isRightSideWaiting) {
-          allowedSignals = allowSellAll ? "ADD_BASIC/REDUCE/SELL_ALL/HOLD" : "ADD_BASIC/REDUCE/HOLD";
-          dcaStrategy = `3. 【定期定額 (尋找買點｜加碼受限：${isAddOnFrozen ? '高利率破季線' : regime.isYieldRocPaused ? '殖利率ROC急升' : '待右側確認'})】`;
+          allowedSignals = buildAllowedList(['ADD_BASIC']);
+          dcaStrategy = `3. 【定期定額 (${isWatchlistOnly ? '觀察建倉｜加碼受限' : '尋找買點｜加碼受限'}：${isAddOnFrozen ? '高利率破季線' : regime.isYieldRocPaused ? '殖利率ROC急升' : '待右側確認'})】`;
           signalRules = `【加碼受限規則】嚴格限制只能輸出以下之一：${allowedSignals}。禁止輸出 ADD_ALL 或 ADD_BONUS。`;
         } else {
-          dcaStrategy = `3. 【定期定額 (尋找買點)】：月底強制扣款判斷: ${isLastTradingDay?'是':'否'}。`;
-          signalRules = `燈號規則：\n${allowSellAll ? '- SELL_ALL (衛星ATR/硬停損/破季線崩壞，或移動鎖利回撤18%全數出清)\n' : ''}- REDUCE (達減碼標準，或主題衛星+20%鎖利減25% / +35%鎖利減50%)\n- ADD_ALL / ADD_BASIC / ADD_BONUS (一般需現價<昨收；若已達右側確認買進則豁免)\n- HOLD (其他或遭鐵律阻擋)`;
+          allowedSignals = buildAllowedList(['ADD_ALL', 'ADD_BASIC', 'ADD_BONUS']);
+          dcaStrategy = `3. 【定期定額 (${isWatchlistOnly ? '觀察建倉評估' : '尋找買點'})】：月底強制扣款判斷: ${isLastTradingDay?'是':'否'}。`;
+          signalRules = `燈號規則：\n${allowSellAll ? '- SELL_ALL (衛星ATR/硬停損/破季線崩壞，或移動鎖利回撤18%全數出清)\n' : ''}${allowReduce ? '- REDUCE (達減碼標準，或主題衛星+20%鎖利減25% / +35%鎖利減50%)\n' : ''}- ADD_ALL / ADD_BASIC / ADD_BONUS (一般需現價<昨收；若已達右側確認買進則豁免)\n- HOLD (其他或遭鐵律阻擋)`;
         }
       } else {
         restrictAddAll = true;
         allowedSignals = (addBlockedByMacro || isRightSideWaiting)
-          ? (allowSellAll ? "REDUCE/SELL_ALL/HOLD" : "REDUCE/HOLD")
-          : (allowSellAll ? "ADD_BONUS/REDUCE/SELL_ALL/HOLD" : "ADD_BONUS/REDUCE/HOLD");
-        dcaStrategy = `3. 【單筆投入】：純粹依據加碼條件(${ADDON_LABELS[settings.addon]||'無'}, ${ADDON_LABELS[settings.addon2]||'無'})、右側確認與出場紀律尋找買賣點。`;
+          ? buildAllowedList([])
+          : buildAllowedList(['ADD_BONUS']);
+        dcaStrategy = `3. 【單筆投入 (${isWatchlistOnly ? '觀察建倉評估' : '波段操作'})】：純粹依據加碼條件(${ADDON_LABELS[settings.addon]||'無'}, ${ADDON_LABELS[settings.addon2]||'無'})、右側確認與出場紀律尋找買賣點。`;
         signalRules = `【單筆投入規則】嚴格限制只能輸出以下之一：${allowedSignals}。`;
       }
       const startDate = data[0]?.date || '未知';
@@ -3384,7 +3397,7 @@ ${macroContextStr}
         : `【動態波動度濾網】：VIX=${volFilter.vixVal !== null ? volFilter.vixVal.toFixed(2) : '無'} <= 25（結合利差補償綜合 ${effectiveMultiplier.toFixed(1)}x，S1:-${adjustedTiers[0]}%/S2:-${adjustedTiers[1]}%/S3:-${adjustedTiers[2]}%）。`;
       const priceRuleNote = isRightSideConfirmedBuy
         ? `鐵律：目前【右側確認買進觸發】，豁免「現價>=昨收禁買」限制！`
-        : `鐵律：現價>=昨收絕對禁買(HOLD/REDUCE${allowSellAll ? '/SELL_ALL' : ''})；現價<昨收絕對禁賣(HOLD/ADD，觸及ATR停損/硬停損/移動鎖利除外)。`;
+        : `鐵律：現價>=昨收絕對禁買(${noBuyAllowedSignals})；現價<昨收絕對禁賣(HOLD/ADD，觸及ATR停損/硬停損/移動鎖利除外)。`;
       let prompt = "";
       if (customAnalysisType === 'STRATEGY_BACKTEST') {
         prompt = `角色：量化策略研究員與專業分析師。
@@ -4823,7 +4836,27 @@ ${signalRules}
                       {(isETF || isBondETF) && (<div className="col-span-2 flex justify-between bg-slate-700/30 p-2 rounded"><span className="text-slate-400 text-xs">參考淨值</span><span className="text-slate-200 text-xs font-medium">{etfData?.nav ? `${formatPrice(etfData.nav)} ${etfData.navSource ? `(${etfData.navSource})` : ''}` : '查無資料'}</span></div>)}
                       {(isBond || isBondETF) && (<div className="col-span-2 flex justify-between bg-slate-700/30 p-2 rounded -mt-2"><span className="text-slate-400 text-xs">參考殖利率</span><span className="text-slate-200 text-xs font-medium">{yieldVal !== null ? `${yieldVal.toFixed(2)}% ${etfData?.yieldSource ? `(${etfData.yieldSource})` : ''}` : '查無資料'}</span></div>)}
                     </div>
-                    <div className="flex justify-end space-x-2 pt-2 border-t border-slate-700/50"><button onClick={(e) => { e.stopPropagation(); moveItem(row['標的'], -1); }} className="p-2 bg-slate-700 rounded hover:bg-slate-600 text-slate-300"><ArrowUp className="w-4 h-4" /></button><button onClick={(e) => { e.stopPropagation(); moveItem(row['標的'], 1); }} className="p-2 bg-slate-700 rounded hover:bg-slate-600 text-slate-300"><ArrowDown className="w-4 h-4" /></button></div>
+                    <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-700/50">
+                      {row['類別'] !== '定存' ? (
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setHoverIndex(null);
+                            setSelectedHistorySymbol(row['標的']);
+                            setTimeframe('1y_1d');
+                            setActiveTab('history');
+                            window.scrollTo({ top: 0, behavior: 'smooth' });
+                          }}
+                          className="flex-1 py-1.5 rounded bg-blue-600/80 hover:bg-blue-600 text-white text-xs font-medium flex items-center justify-center gap-1 transition-colors"
+                        >
+                          <LineIcon className="w-3.5 h-3.5" />查看走勢 / AI分析
+                        </button>
+                      ) : <span />}
+                      <div className="flex items-center space-x-2">
+                        <button onClick={(e) => { e.stopPropagation(); moveItem(row['標的'], -1); }} className="p-2 bg-slate-700 rounded hover:bg-slate-600 text-slate-300"><ArrowUp className="w-4 h-4" /></button>
+                        <button onClick={(e) => { e.stopPropagation(); moveItem(row['標的'], 1); }} className="p-2 bg-slate-700 rounded hover:bg-slate-600 text-slate-300"><ArrowDown className="w-4 h-4" /></button>
+                      </div>
+                    </div>
                   </div>
                 );
               })}
@@ -4837,6 +4870,7 @@ ${signalRules}
                       {[ { label: '標的代號', key: '標的' }, { label: '名稱/類別', key: '類別' }, { label: '參考淨值', key: 'nav' }, { label: '參考殖利率', key: 'yield' }, { label: '策略類型與設定', key: 'class' }, { label: '平均成本', key: 'buyPrice' }, { label: '現價', key: 'currentPrice' }, { label: '總股數', key: 'shares' }, { label: '總損益 (淨)', key: 'profitLoss' }, { label: '報酬率 (淨)', key: 'roi' } ].map(header => (
                         <th key={header.key} onClick={() => header.key !== 'class' && header.key !== 'nav' && header.key !== 'yield' && requestSort(header.key)} className={`px-6 py-3 text-xs font-medium text-slate-400 uppercase tracking-wider ${header.key !== 'class' && header.key !== 'nav' && header.key !== 'yield' ? 'cursor-pointer hover:text-white' : ''} transition-colors group ${['標的', '類別', 'nav', 'yield', 'class'].includes(header.key) ? 'text-left' : 'text-right'}`}><div className={`flex items-center ${['標的', '類別', 'nav', 'yield', 'class'].includes(header.key) ? 'justify-start' : 'justify-end'}`}>{String(header.label)}{header.key !== 'class' && header.key !== 'nav' && header.key !== 'yield' && <SortIcon columnKey={header.key} />}</div></th>
                       ))}
+					  <th className="px-4 py-3 text-right text-xs font-medium text-slate-400 uppercase tracking-wider">操作</th>
                     </tr>
                   </thead>
                   <tbody className="bg-slate-800 divide-y divide-slate-700">
@@ -4893,7 +4927,26 @@ ${signalRules}
                               <div className="space-y-1"><div className="flex justify-between text-xs"><span className="text-slate-300">總成本:</span><span className="text-white font-medium">{formatCurrency(row.costBasis)}</span></div><div className="flex justify-between text-xs"><span className="text-slate-300">總市值:</span><span className="text-yellow-400 font-medium">{formatCurrency(row.marketValue)}</span></div><div className="flex justify-between text-xs pt-1 border-t border-slate-600/50"><span className="text-slate-400">帳面損益:</span><span className={(row.grossProfit || 0) >= 0 ? 'text-red-300' : 'text-green-300'}>{formatCurrency(row.grossProfit)}</span></div><div className="flex justify-between text-xs"><span className="text-slate-400">預估手續費:</span><span className="text-slate-300">-{formatCurrency(row.estimateFee)}</span></div><div className="flex justify-between text-xs"><span className="text-slate-400">預估稅金:</span><span className="text-slate-300">-{formatCurrency(row.estimateTax)}</span></div></div>
                             </div>
                           </td>
-                          <td className={`px-6 py-4 whitespace-nowrap text-right text-sm font-bold ${(row.roi || 0) >= 0 ? 'text-red-500' : 'text-green-500'}`}>{formatPercent(row.roi)}</td>
+						  <td className={`px-6 py-4 whitespace-nowrap text-right text-sm font-bold ${(row.roi || 0) >= 0 ? 'text-red-500' : 'text-green-500'}`}>{formatPercent(row.roi)}</td>
+                          <td className="px-4 py-4 whitespace-nowrap text-right">
+                            {row['類別'] !== '定存' ? (
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setHoverIndex(null);
+                                  setSelectedHistorySymbol(row['標的']);
+                                  setTimeframe('1y_1d');
+                                  setActiveTab('history');
+                                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                                }}
+                                className="px-2.5 py-1.5 rounded bg-blue-600/80 hover:bg-blue-600 text-white text-xs font-medium inline-flex items-center gap-1 transition-colors shadow-sm"
+                              >
+                                <LineIcon className="w-3.5 h-3.5" />走勢 / AI
+                              </button>
+                            ) : (
+                              <span className="text-slate-600 text-xs">-</span>
+                            )}
+                          </td>
                         </tr>
                       );
                     })}
@@ -5061,8 +5114,14 @@ ${signalRules}
 
                           <div className="flex items-center justify-between gap-2 pt-1">
                             <button
-                              onClick={() => { setSelectedHistorySymbol(row['標的']); setTimeframe('1y_1d'); setActiveTab('history'); }}
-                              className="flex-1 py-1.5 rounded bg-blue-600/80 hover:bg-blue-600 text-white text-xs font-medium flex items-center justify-center gap-1"
+                              onClick={() => {
+                                setHoverIndex(null);
+                                setSelectedHistorySymbol(row['標的']);
+                                setTimeframe('1y_1d');
+                                setActiveTab('history');
+                                window.scrollTo({ top: 0, behavior: 'smooth' });
+                              }}
+                              className="flex-1 py-1.5 rounded bg-blue-600/80 hover:bg-blue-600 text-white text-xs font-medium flex items-center justify-center gap-1 transition-colors"
                             >
                               <LineIcon className="w-3.5 h-3.5" />查看走勢 / AI分析
                             </button>
@@ -5170,8 +5229,14 @@ ${signalRules}
                               <td className="px-4 py-3 whitespace-nowrap text-right">
                                 <div className="flex items-center justify-end gap-2">
                                   <button
-                                    onClick={() => { setSelectedHistorySymbol(row['標的']); setTimeframe('1y_1d'); setActiveTab('history'); }}
-                                    className="px-2.5 py-1.5 rounded bg-blue-600/80 hover:bg-blue-600 text-white text-xs font-medium flex items-center gap-1"
+                                    onClick={() => {
+                                      setHoverIndex(null);
+                                      setSelectedHistorySymbol(row['標的']);
+                                      setTimeframe('1y_1d');
+                                      setActiveTab('history');
+                                      window.scrollTo({ top: 0, behavior: 'smooth' });
+                                    }}
+                                    className="px-2.5 py-1.5 rounded bg-blue-600/80 hover:bg-blue-600 text-white text-xs font-medium flex items-center gap-1 transition-colors shadow-sm"
                                   >
                                     <LineIcon className="w-3.5 h-3.5" />走勢 / AI
                                   </button>
