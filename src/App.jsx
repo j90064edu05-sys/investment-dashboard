@@ -15,9 +15,9 @@ import {
 } from 'lucide-react';
 
 /**
- * Alpha 投資戰情室 - 雲端自動 AI 分析引擎 (V58.2 帳本閉環與波段狀態機完整版)
+ * Alpha 投資戰情室 - 雲端自動 AI 分析引擎 (V58.3 帳本閉環與波段狀態機完整版)
  *
- * [V58.2 核心升級]
+ * [V58.3 核心升級]
  * 1. 觀察名單雲端分頁與自動投資評估 (AI_觀察名單)：
  *    - 新增「AI_觀察名單」分頁 (標的 / 名稱 / 類別 / 加入時間 / 備註)，支援從網頁端新增／移除，亦可直接在 Google 試算表手動增修。
  *    - 每日定時排程 (08:30 / 12:00) 會自動合併「工作表1」持倉與「AI_觀察名單」標的進行深度分析，評估是否適合首次建倉或啟動定期定額，結果直接寫入「AI_分析報告」。
@@ -1485,8 +1485,185 @@ const savePriceCache = (newPrices, extraData) => {
   } catch (e) {}
 };
 
-const withTimer = async (_label, fn) => {
-  return await fn();
+// V58.3：統一將雲端報告時間（含 ISO UTC ...Z、中文上下午、斜線格式）精準正規化為 UTC+8 台北時間
+const formatReportTimeTaipei = (raw) => {
+  if (!raw) return '';
+  const str = String(raw).trim();
+  if (!str) return '';
+
+  // 1. ISO 8601 含時區字串 (如 GAS JSON.stringify 輸出之 2026-12-23T04:00:05.000Z)
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?(\.\d+)?(Z|[+-]\d{2}:?\d{2})$/i.test(str)) {
+    const dt = new Date(str);
+    if (!isNaN(dt.getTime())) {
+      return new Intl.DateTimeFormat('sv-SE', {
+        timeZone: 'Asia/Taipei',
+        year: 'numeric', month: '2-digit', day: '2-digit',
+        hour: '2-digit', minute: '2-digit', second: '2-digit',
+        hour12: false
+      }).format(dt);
+    }
+  }
+
+  // 2. 中文上午／下午格式 (如 gviz CSV 輸出 2026/12/23 下午 12:05:30)
+  const zhMatch = str.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})\s*(上午|下午)\s*(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?/);
+  if (zhMatch) {
+    const [, y, mo, d, ampm, hhRaw, mm, ss = '00'] = zhMatch;
+    let hh = parseInt(hhRaw, 10);
+    if (ampm === '下午' && hh < 12) hh += 12;
+    if (ampm === '上午' && hh === 12) hh = 0;
+    return `${y}-${mo.padStart(2, '0')}-${d.padStart(2, '0')} ${String(hh).padStart(2, '0')}:${mm.padStart(2, '0')}:${ss.padStart(2, '0')}`;
+  }
+
+  // 3. 一般 YYYY/MM/DD HH:mm:ss 或 YYYY-M-D H:m:s
+  const stdMatch = str.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})(?:[\sT]+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?/);
+  if (stdMatch) {
+    const [, y, mo, d, hh, mm, ss = '00'] = stdMatch;
+    const datePart = `${y}-${mo.padStart(2, '0')}-${d.padStart(2, '0')}`;
+    if (hh === undefined) return datePart;
+    return `${datePart} ${hh.padStart(2, '0')}:${mm.padStart(2, '0')}:${ss.padStart(2, '0')}`;
+  }
+
+  return str;
+};
+
+// V58.3：推算上一個台灣交易日 (用於偵測前一日 K 線是否遺失)
+const getPreviousTradingDate = (holidays = [], refDateStr = null) => {
+  const baseStr = refDateStr || getLogicalTradingDate(holidays, false);
+  const [y, m, d] = baseStr.split('-').map(Number);
+  const dt = new Date(y, m - 1, d);
+  dt.setDate(dt.getDate() - 1);
+  while (true) {
+    const dow = dt.getDay();
+    const yStr = dt.getFullYear();
+    const mStr = String(dt.getMonth() + 1).padStart(2, '0');
+    const dStr = String(dt.getDate()).padStart(2, '0');
+    if (dow === 0 || dow === 6 || holidays.includes(`${yStr}${mStr}${dStr}`)) {
+      dt.setDate(dt.getDate() - 1);
+    } else {
+      return `${yStr}-${mStr}-${dStr}`;
+    }
+  }
+};
+
+// V58.3：本地 30 日已驗證 K 線防退化快取（防止 Yahoo 偶發漏給前一日交易資料）
+const getRecentKlinesBackup = (symbol) => {
+  try {
+    const all = JSON.parse(localStorage.getItem('alpha_recent_klines_cache') || '{}');
+    return Array.isArray(all[symbol]) ? all[symbol] : [];
+  } catch { return []; }
+};
+
+const saveRecentKlinesBackup = (symbol, points = []) => {
+  if (!symbol || !Array.isArray(points) || points.length === 0) return;
+  try {
+    const all = JSON.parse(localStorage.getItem('alpha_recent_klines_cache') || '{}');
+    const validRecent = points
+      .filter(p => p && p.date && p.close > 0 && !p.isPatched && !p.isPrevClosePatched)
+      .slice(-30)
+      .map(p => ({ date: p.date, open: p.open, high: p.high, low: p.low, close: p.close, volume: p.volume || 0, ts: p.ts }));
+    all[symbol] = validRecent;
+    localStorage.setItem('alpha_recent_klines_cache', JSON.stringify(all));
+  } catch (e) {}
+};
+
+// V58.3：解析民國年日期 (如 115/12/22 或 115/12/22＊)
+const parseRocDateStr = (raw) => {
+  const clean = String(raw || '').replace(/[^\d\/]/g, '');
+  const parts = clean.split('/');
+  if (parts.length !== 3) return null;
+  let y = parseInt(parts[0], 10);
+  const m = parseInt(parts[1], 10);
+  const d = parseInt(parts[2], 10);
+  if (isNaN(y) || isNaN(m) || isNaN(d)) return null;
+  if (y < 1911) y += 1911;
+  return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+};
+
+const parseCleanNum = (raw) => {
+  const s = String(raw ?? '').replace(/,/g, '').replace(/[^\d.\-]/g, '').trim();
+  if (!s || s === '-' || s === '.') return null;
+  const v = parseFloat(s);
+  return isNaN(v) ? null : v;
+};
+
+// V58.3：前端備援直抓 TWSE / TPEx 官方當月日線 (當無 GAS 時補齊前一日交易資料)
+const fetchTwOfficialMonthlyOhlcFrontend = async (symbol) => {
+  const upper = String(symbol || '').toUpperCase();
+  const isTwListed = upper.endsWith('.TW');
+  const isTwOtc = upper.endsWith('.TWO');
+  if (!isTwListed && !isTwOtc) return [];
+  const pureCode = getPureCode(upper);
+  const { y, m, d } = getTaipeiTime();
+  const months = [{ year: y, month: m }];
+  if (d <= 7) {
+    months.unshift({ year: m === 1 ? y - 1 : y, month: m === 1 ? 12 : m - 1 });
+  }
+  const results = [];
+  for (const ym of months) {
+    try {
+      if (isTwListed) {
+        const dateParam = `${ym.year}${String(ym.month).padStart(2, '0')}01`;
+        const json = await smartFetch(`https://www.twse.com.tw/exchangeReport/STOCK_DAY?response=json&date=${dateParam}&stockNo=${encodeURIComponent(pureCode)}`, 'json', 6000);
+        if (json?.stat === 'OK' && Array.isArray(json.data)) {
+          json.data.forEach(row => {
+            const dStr = parseRocDateStr(row[0]);
+            const c = parseCleanNum(row[6]);
+            if (!dStr || c == null || c <= 0) return;
+            const o = parseCleanNum(row[3]) || c;
+            const h = Math.max(parseCleanNum(row[4]) || c, o, c);
+            const l = Math.min(parseCleanNum(row[5]) || c, o, c);
+            const v = parseCleanNum(row[1]) || 0;
+            results.push({ date: dStr, open: o, high: h, low: l, close: c, volume: v, ts: new Date(`${dStr}T05:30:00Z`).getTime() });
+          });
+        }
+      } else {
+        const dateParam = `${ym.year}/${String(ym.month).padStart(2, '0')}/01`;
+        const json = await smartFetch(`https://www.tpex.org.tw/www/zh-tw/afterTrading/tradingStock?code=${encodeURIComponent(pureCode)}&date=${encodeURIComponent(dateParam)}&response=json`, 'json', 6000);
+        const table = json?.tables?.[0];
+        if (Array.isArray(table?.data)) {
+          const fields = table.fields || [];
+          let dateIdx = 0, volIdx = 1, openIdx = 3, highIdx = 4, lowIdx = 5, closeIdx = 6, volUnit = 1000;
+          fields.forEach((f, idx) => {
+            const ft = String(f || '');
+            if (ft.includes('日期')) dateIdx = idx;
+            else if (ft.includes('開盤')) openIdx = idx;
+            else if (ft.includes('最高')) highIdx = idx;
+            else if (ft.includes('最低')) lowIdx = idx;
+            else if (ft.includes('收盤')) closeIdx = idx;
+            else if (ft.includes('成交') && (ft.includes('股') || ft.includes('張'))) {
+              volIdx = idx;
+              volUnit = (ft.includes('仟') || ft.includes('千') || ft.includes('張')) ? 1000 : 1;
+            }
+          });
+          table.data.forEach(row => {
+            const dStr = parseRocDateStr(row[dateIdx]);
+            const c = parseCleanNum(row[closeIdx]);
+            if (!dStr || c == null || c <= 0) return;
+            const o = parseCleanNum(row[openIdx]) || c;
+            const h = Math.max(parseCleanNum(row[highIdx]) || c, o, c);
+            const l = Math.min(parseCleanNum(row[lowIdx]) || c, o, c);
+            const rawV = parseCleanNum(row[volIdx]) || 0;
+            results.push({ date: dStr, open: o, high: h, low: l, close: c, volume: Math.round(rawV * volUnit), ts: new Date(`${dStr}T05:30:00Z`).getTime() });
+          });
+        }
+      }
+    } catch (e) {}
+  }
+  return results;
+};
+
+const withTimer = async (label, fn, logFn = null) => {
+  const t0 = performance.now();
+  try {
+    const res = await fn();
+    const ms = Math.round(performance.now() - t0);
+    if (typeof logFn === 'function') logFn('info', 'API', `${label} 完成 (${ms}ms)`);
+    return res;
+  } catch (err) {
+    const ms = Math.round(performance.now() - t0);
+    if (typeof logFn === 'function') logFn('warn', 'API', `${label} 失敗 (${ms}ms): ${err?.message || err}`);
+    throw err;
+  }
 };
 
 const renderShape = (shape, cx, cy, color, r = 5) => {
@@ -1842,6 +2019,15 @@ const App = () => {
     }
   }, [macroData, yieldRocPaused, persistYieldRocState]);
 
+  const addLog = useCallback((level = 'info', tag = 'SYSTEM', msg = '') => {
+    const timeStr = new Intl.DateTimeFormat('zh-TW', {
+      timeZone: 'Asia/Taipei', hour12: false,
+      hour: '2-digit', minute: '2-digit', second: '2-digit'
+    }).format(new Date());
+    const formatted = tag ? `[${tag}] ${String(msg)}` : String(msg);
+    setAppLogs(prev => [...prev, { time: timeStr, level, msg: formatted }].slice(-300));
+  }, []);
+
   useEffect(() => {
     const originalLog = console.log; const originalWarn = console.warn; const originalError = console.error;
     const handleLog = (level, originalFn, ...args) => {
@@ -1851,17 +2037,19 @@ const App = () => {
         return String(a);
       }).join(' ');
       if (level === 'warn' && msg.includes('of chart should be greater than 0')) return;
-      originalFn(...args); 
-      const timeStr = new Date().toLocaleTimeString('zh-TW', { hour12: false });
-      setTimeout(() => {
-        setAppLogs(prev => [...prev, { time: timeStr, level, msg }].slice(-200));
-      }, 0);
+      originalFn(...args);
+      const timeStr = new Intl.DateTimeFormat('zh-TW', {
+        timeZone: 'Asia/Taipei', hour12: false,
+        hour: '2-digit', minute: '2-digit', second: '2-digit'
+      }).format(new Date());
+      setAppLogs(prev => [...prev, { time: timeStr, level, msg }].slice(-300));
     };
     console.log = (...args) => handleLog('info', originalLog, ...args);
     console.warn = (...args) => handleLog('warn', originalWarn, ...args);
     console.error = (...args) => handleLog('error', originalError, ...args);
+    addLog('ok', 'INIT', 'Alpha 投資戰情室 V58.3 系統日誌已啟動');
     return () => { console.log = originalLog; console.warn = originalWarn; console.error = originalError; };
-  }, []);
+  }, [addLog]);
 
   useEffect(() => {
     if (logsContainerRef.current) logsContainerRef.current.scrollTop = logsContainerRef.current.scrollHeight;
@@ -2424,7 +2612,7 @@ const App = () => {
       const rawSym = String(row[symIdx] || '').trim();
       if (!rawSym || rawSym === '標的') continue;
 
-      const timeStr = String(row[timeIdx] || '').trim();
+      const timeStr = formatReportTimeTaipei(row[timeIdx]);
       const rawSig = String(row[sigIdx] || 'HOLD').trim().toUpperCase();
       const validSignals = ['ADD_ALL', 'ADD_BASIC', 'ADD_BONUS', 'SELL_ALL', 'REDUCE', 'HOLD'];
       const signal = validSignals.find(s => rawSig.includes(s)) || 'HOLD';
@@ -2456,6 +2644,7 @@ const App = () => {
         });
         return next;
       });
+	  addLog('ok', 'CLOUD', `成功載入 ${count} 筆雲端分析報告（來源：${sourceLabel}）`);
     }
     return count;
   }, []);
@@ -2472,6 +2661,7 @@ const App = () => {
         if (res.ok) {
           const json = await res.json();
           if (json && json.status === 'success') {
+			addLog('info', 'GAS', `GET_REPORTS 成功：報告 ${Array.isArray(json.rows) ? Math.max(0, json.rows.length - 1) : 0} 筆、設定 ${Object.keys(json.settings || {}).length} 檔、觀察名單 ${Array.isArray(json.watchlist) ? json.watchlist.length : 0} 檔`);
             if (json.settings) {
               setInvestmentSettings(prev => {
                 const updated = { ...prev };
@@ -2562,7 +2752,9 @@ const App = () => {
             }
           }
         }
-      } catch (e) {}
+      } catch (e) {
+		  addLog('warn', 'GAS', `GET_REPORTS 讀取失敗，將改用試算表 CSV 備援：${e.message}`);
+	  }
     }
 
     const Papa = await loadPapaParse();
@@ -2659,6 +2851,7 @@ const App = () => {
               if (hasCompleteFredData(gasResult) && hasExtendedMetrics(gasResult)) {
                 const enrichedGas = { ...gasResult, _source: dataSource };
                 setMacroData(enrichedGas);
+				addLog('ok', 'MACRO', 總經數據已更新（來源：${dataSource}，更新時間：${enrichedGas.updatedAt}）);
                 localStorage.setItem('alpha_macro_data_cache', JSON.stringify({ cacheDate: today, data: enrichedGas }));
                 localStorage.setItem('alpha_macro_last_valid', JSON.stringify(enrichedGas));
                 setMacroLoading(false);
@@ -2908,6 +3101,8 @@ const App = () => {
         twii: twii || lastValid.twii || null
       };
       setMacroData(result);
+	  const missingKeys = ['fedRate', 'usCpiYoY', 'usUnrate', 'spread10Y2Y', 'us10Y', 'vix'].filter(k => !result[k]);
+	  addLog(missingKeys.length > 0 ? 'warn' : 'ok', 'MACRO', `總經載入完成（來源：${dataSource}）${missingKeys.length > 0 ? `｜缺漏：${missingKeys.join(', ')}` : '｜全指標齊全'}`);
       const nextValid = { ...lastValid };
       ['fedRate', 'usCpiYoY', 'usUnrate', 'spread10Y2Y', 'us10Y', 'vix', 'dxy', 'twii'].forEach(k => {
         if (result[k]) nextValid[k] = result[k];
@@ -2989,6 +3184,7 @@ const App = () => {
     const newPrices = { ...realTimePrices }; const newEtfData = { ...etfExtraData };
     const misPriceMap = {}; const misPrevPriceMap = {}; const misTimeMap = {}; const misEtfNavMap = {}; const misEtfPriceMap = {};
     try {
+	  addLog('info', 'PRICE', 開始更新 ${symbolsToFetchList.length} 檔標的與匯率/殖利率即時報價...);
       if (signal.aborted) throw new Error('AbortError');
       const [twseEodRes, tpexEodRes] = await Promise.all([
         withTimer("TWSE_EOD", () => fetchOfficialDataWithDegradation('https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL', signal)),
@@ -3083,6 +3279,9 @@ const App = () => {
         newEtfData[symbol] = extra;
       });
       savePriceCache(newPrices, newEtfData);
+	  const fetchedCount = uniqueSymbols.filter(s => s !== '定存' && !s.includes('-TD') && newPrices[s] != null).length;
+      const missingList = uniqueSymbols.filter(s => s !== '定存' && !s.includes('-TD') && newPrices[s] == null);
+      addLog(missingList.length > 0 ? 'warn' : 'ok', 'PRICE', `即時報價更新完成：成功 ${fetchedCount} 檔${missingList.length > 0 ? `｜失敗：${missingList.join(', ')}` : ''}`);
       setRealTimePrices(newPrices); setEtfExtraData(newEtfData); setHistoricalData({});
       setPriceLoading(false); setLastUpdated(new Date()); setLoadingMessage('更新即時股價中...'); 
       processData(data, newPrices, newEtfData);
@@ -3599,17 +3798,20 @@ ${signalRules}
           setUsedModel(finalResult.model); setIsDetailExpanded(true); 
         }
         if (!signal.aborted) {
-          updateAiCache(cacheKey, { summary: consensusSummary, detail: finalResult.detail, signal: majoritySignal, model: finalResult.model }, dataDate); 
+          updateAiCache(cacheKey, { summary: consensusSummary, detail: finalResult.detail, signal: majoritySignal, model: finalResult.model }, dataDate);
+		  addLog('ok', 'AI', `${symbol} 分析完成：燈號=${majoritySignal}（模型：${finalResult.model}，多數決 ${maxCount}/${results.length}）`);		  
           if (customAnalysisType !== 'STRATEGY_BACKTEST') {
             await syncReportToSheet(symbol, stockName, majoritySignal, consensusSummary, finalResult.detail);
           }
         }
       } catch (err) { 
         if (activeHistorySymbolRef.current === symbol) {
+		  addLog('error', 'AI', ${symbol} 分析失敗：${err.message});
           setAiSummary(String(err.message).includes('AbortError') || signal.aborted ? "已手動中斷 AI 分析。" : `分析暫時無法使用: ${err.message}`); 
         }
       } 
     } catch(err) { 
+	  addLog('error', 'AI', ${symbol} 分析失敗：${err.message});
       if (activeHistorySymbolRef.current === symbol) setAiSummary(`分析發生嚴重錯誤: ${err.message}`); 
     } finally { 
       if (activeHistorySymbolRef.current === symbol) { setIsAiSummarizing(false); setAiProgressMsg(''); }
@@ -3704,58 +3906,174 @@ ${signalRules}
   const fetchHistoricalData = async (symbol, tf) => {
     if (!symbol || symbol.includes('TD') || symbol === '定存') return;
     if (activeHistorySymbolRef.current === symbol) { setHistoryLoading(true); setHistoryError(null); setIsAiSummarizing(false); }
+    const t0 = performance.now();
+    addLog('info', 'HISTORY', `開始抓取 ${symbol} (${tf}) 歷史 K 線...`);
     try {
-      let range = '1y'; let interval = '1d';
-      if (tf === '5y_1wk') { range = '5y'; interval = '1wk'; }
-      if (tf === '10y_1mo') { range = '10y'; interval = '1mo'; }
-      const result = await smartFetch(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?interval=${interval}&range=${range}`, 'json', 8000);
-      if (!result) throw new Error('連線超時或遭阻擋');
-      if (result.chart && result.chart.error) throw new Error(`Yahoo API 錯誤: ${result.chart.error.description || result.chart.error.code}`);
-      const chartData = result?.chart?.result?.[0];
-      if (chartData && chartData.timestamp) {
-        const timestamps = chartData.timestamp; const quote = chartData.indicators.quote[0];
-        let rawPoints = timestamps.map((ts, i) => {
-          const c = quote.close[i]; const h = quote.high[i];
-          if (c == null || h == null) return null;
-          return {
-            date: new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei' }).format(new Date(ts * 1000)),
-            close: c, high: h, low: quote.low[i] ?? c, open: quote.open[i] ?? c, volume: quote.volume?.[i] || 0, ts: ts * 1000
-          };
-        }).filter(Boolean);
-        const manualKLines = JSON.parse(localStorage.getItem('investment_manual_klines') || '{}');
-        const symbolManualData = manualKLines[symbol] || {};
-        Object.keys(symbolManualData).forEach(date => {
-          const patchItem = symbolManualData[date];
-          const existingIdx = rawPoints.findIndex(p => p.date === date);
-          const existingPt = existingIdx >= 0 ? rawPoints[existingIdx] : null;
-          const dateTs = new Date(date).getTime() || Date.now();
-          if (typeof patchItem === 'object' && patchItem !== null) {
-            const c = !isNaN(parseFloat(patchItem.close)) ? parseFloat(patchItem.close) : (existingPt?.close || 0);
-            const o = !isNaN(parseFloat(patchItem.open)) ? parseFloat(patchItem.open) : (existingPt?.open ?? c);
-            const h = Math.max(!isNaN(parseFloat(patchItem.high)) ? parseFloat(patchItem.high) : (existingPt?.high ?? Math.max(o, c)), o, c);
-            const l = Math.min(!isNaN(parseFloat(patchItem.low)) ? parseFloat(patchItem.low) : (existingPt?.low ?? Math.min(o, c)), o, c);
-            const v = !isNaN(parseFloat(patchItem.volume)) ? parseFloat(patchItem.volume) : (existingPt?.volume ?? 0);
-            const newData = { date, close: c, open: o, high: h, low: l, volume: v, isManual: true, ts: existingPt?.ts || dateTs };
-            if (existingIdx >= 0) rawPoints[existingIdx] = { ...existingPt, ...newData }; else rawPoints.push(newData);
-          } else {
-            const price = parseFloat(patchItem);
-            if (!isNaN(price)) {
-              if (existingIdx >= 0) rawPoints[existingIdx] = { ...existingPt, close: price, high: Math.max(existingPt.high ?? price, price), low: Math.min(existingPt.low ?? price, price), isManual: true };
-              else rawPoints.push({ date, close: price, open: price, high: price, low: price, volume: 0, isManual: true, ts: dateTs });
+      let rawPoints = [];
+      let metaPrevClose = null;
+      let histSource = 'Yahoo';
+      let backfilledDates = [];
+
+      // 【第 1 層】優先透過 GAS 雲端 GET_HISTORY（免 CORS + 自動以 TWSE/TPEx 官方資料補齊前一日 K 線）
+      const targetGasUrl = (gasWebAppUrl || localStorage.getItem('gas_webapp_url') || '').trim();
+      if (targetGasUrl) {
+        try {
+          const controller = new AbortController();
+          const tid = setTimeout(() => controller.abort(), 12000);
+          const gasHistUrl = targetGasUrl + (targetGasUrl.includes('?') ? '&' : '?') + `action=GET_HISTORY&symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(tf)}&_t=${Date.now()}`;
+          const res = await fetch(gasHistUrl, { method: 'GET', credentials: 'omit', cache: 'no-store', redirect: 'follow', signal: controller.signal });
+          clearTimeout(tid);
+          if (res.ok) {
+            const json = await res.json();
+            if (json?.status === 'success' && Array.isArray(json.data) && json.data.length > 0) {
+              rawPoints = json.data;
+              metaPrevClose = json.prevClose ?? null;
+              histSource = `GAS(${json.source || 'Yahoo'})`;
+              backfilledDates = Array.isArray(json.backfilledDates) ? json.backfilledDates : [];
             }
           }
+        } catch (gasErr) {
+          addLog('warn', 'HISTORY', `${symbol} GAS GET_HISTORY 失敗，降級前端直抓：${gasErr.message}`);
+        }
+      }
+
+      // 【第 2 層】前端直抓備援（Yahoo query1 -> query2 容錯解析 + 台股官方月日線補齊）
+      if (rawPoints.length === 0) {
+        let range = '1y'; let interval = '1d';
+        if (tf === '5y_1wk') { range = '5y'; interval = '1wk'; }
+        if (tf === '10y_1mo') { range = '10y'; interval = '1mo'; }
+        const hosts = ['query1.finance.yahoo.com', 'query2.finance.yahoo.com'];
+        let chartData = null;
+        for (let hIdx = 0; hIdx < hosts.length; hIdx++) {
+          const result = await smartFetch(`https://${hosts[hIdx]}/v8/finance/chart/${encodeURIComponent(symbol)}?interval=${interval}&range=${range}&includePrePost=false&_t=${Date.now()}`, 'json', 8000);
+          if (result?.chart?.result?.[0]?.timestamp?.length > 0) {
+            chartData = result.chart.result[0];
+            histSource = hIdx === 0 ? 'Yahoo-Q1' : 'Yahoo-Q2';
+            break;
+          }
+        }
+        if (!chartData) throw new Error('Yahoo 雙主機連線超時或查無圖表數據');
+
+        const timestamps = chartData.timestamp;
+        const quote = chartData.indicators?.quote?.[0] || {};
+        const adjCloseArr = chartData.indicators?.adjclose?.[0]?.adjclose || [];
+        metaPrevClose = chartData.meta?.previousClose ?? null;
+
+        const byDate = {};
+        timestamps.forEach((ts, i) => {
+          let c = quote.close?.[i];
+          if ((c == null || isNaN(c)) && adjCloseArr[i] != null && !isNaN(adjCloseArr[i])) c = adjCloseArr[i];
+          if (c == null || isNaN(c) || c <= 0) return;
+          const dateStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei' }).format(new Date(ts * 1000));
+          const o = (quote.open?.[i] != null && !isNaN(quote.open[i])) ? quote.open[i] : c;
+          const h = Math.max((quote.high?.[i] != null && !isNaN(quote.high[i])) ? quote.high[i] : c, o, c);
+          const l = Math.min((quote.low?.[i] != null && !isNaN(quote.low[i])) ? quote.low[i] : c, o, c);
+          const v = (quote.volume?.[i] != null && !isNaN(quote.volume[i])) ? quote.volume[i] : 0;
+          const existing = byDate[dateStr];
+          if (!existing || (v > 0 && existing.volume === 0) || (h !== l && existing.high === existing.low)) {
+            byDate[dateStr] = { date: dateStr, close: c, high: h, low: l, open: o, volume: v, ts: ts * 1000 };
+          }
         });
-        rawPoints.sort((a, b) => new Date(a.date) - new Date(b.date));
-        const processedData = processTechnicalData(rawPoints);
-        setHistoricalData(prev => ({ ...prev, [`${symbol}_${tf}`]: processedData }));
-        if (activeHistorySymbolRef.current === symbol) { setHistoryLoading(false); applyExistingReportForSymbol(symbol, aiAnalysisType); }
-      } else { throw new Error('解析不到圖表數據'); }
+
+        // 前端若為台股日線且缺少前一日交易資料，嘗試補抓證交所／櫃買中心官方月資料
+        const isTwAsset = symbol.includes('.TW') || symbol.includes('.TWO');
+        if (tf === '1y_1d' && isTwAsset) {
+          const prevTradeDate = getPreviousTradingDate(twseHolidays);
+          if (!byDate[prevTradeDate] || byDate[prevTradeDate].volume === 0) {
+            const officialBars = await fetchTwOfficialMonthlyOhlcFrontend(symbol);
+            officialBars.forEach(ob => {
+              const cur = byDate[ob.date];
+              if (!cur || cur.volume === 0 || cur.high === cur.low) {
+                byDate[ob.date] = ob;
+                if (!cur) backfilledDates.push(ob.date);
+              }
+            });
+            if (backfilledDates.length > 0) histSource += '+官方補齊';
+          }
+        }
+        rawPoints = Object.keys(byDate).sort().map(k => byDate[k]);
+      }
+
+      // 【第 3 層】本地 30 日防退化快取合併（防止 Yahoo 偶發吐出缺漏前一日之資料）
+      if (tf === '1y_1d' && rawPoints.length > 0) {
+        const dateSet = new Set(rawPoints.map(p => p.date));
+        const backupBars = getRecentKlinesBackup(symbol);
+        const restoredFromCache = [];
+        backupBars.forEach(bp => {
+          if (bp.date && !dateSet.has(bp.date) && bp.close > 0) {
+            rawPoints.push({ ...bp, isRestoredBackup: true });
+            dateSet.add(bp.date);
+            restoredFromCache.push(bp.date);
+          }
+        });
+        if (restoredFromCache.length > 0) {
+          backfilledDates = [...backfilledDates, ...restoredFromCache.map(d => `${d}(快取)`)];
+        }
+        saveRecentKlinesBackup(symbol, rawPoints);
+
+        // 【第 4 層】prevClose 安全網：若仍缺少前一日交易資料，以昨收補位避免斷層
+        const isTwAsset = symbol.includes('.TW') || symbol.includes('.TWO');
+        const expectedPrevDate = isTwAsset ? getPreviousTradingDate(twseHolidays) : null;
+        const effectivePrevClose = metaPrevClose ?? etfExtraData[symbol]?.prevClose;
+        if (expectedPrevDate && !dateSet.has(expectedPrevDate) && effectivePrevClose > 0) {
+          const sortedDates = Array.from(dateSet).sort();
+          const latestBeforeToday = sortedDates[sortedDates.length - 1] || '';
+          if (latestBeforeToday < expectedPrevDate) {
+            rawPoints.push({
+              date: expectedPrevDate,
+              open: effectivePrevClose, high: effectivePrevClose, low: effectivePrevClose, close: effectivePrevClose,
+              volume: 0, isPrevClosePatched: true, ts: new Date(`${expectedPrevDate}T05:30:00Z`).getTime()
+            });
+            backfilledDates.push(`${expectedPrevDate}(昨收補位)`);
+          }
+        }
+      }
+
+      // 套用手動補齊／修正 K 線
+      const manualKLines = JSON.parse(localStorage.getItem('investment_manual_klines') || '{}');
+      const symbolManualData = manualKLines[symbol] || {};
+      Object.keys(symbolManualData).forEach(date => {
+        const patchItem = symbolManualData[date];
+        const existingIdx = rawPoints.findIndex(p => p.date === date);
+        const existingPt = existingIdx >= 0 ? rawPoints[existingIdx] : null;
+        const dateTs = new Date(date).getTime() || Date.now();
+        if (typeof patchItem === 'object' && patchItem !== null) {
+          const c = !isNaN(parseFloat(patchItem.close)) ? parseFloat(patchItem.close) : (existingPt?.close || 0);
+          const o = !isNaN(parseFloat(patchItem.open)) ? parseFloat(patchItem.open) : (existingPt?.open ?? c);
+          const h = Math.max(!isNaN(parseFloat(patchItem.high)) ? parseFloat(patchItem.high) : (existingPt?.high ?? Math.max(o, c)), o, c);
+          const l = Math.min(!isNaN(parseFloat(patchItem.low)) ? parseFloat(patchItem.low) : (existingPt?.low ?? Math.min(o, c)), o, c);
+          const v = !isNaN(parseFloat(patchItem.volume)) ? parseFloat(patchItem.volume) : (existingPt?.volume ?? 0);
+          const newData = { date, close: c, open: o, high: h, low: l, volume: v, isManual: true, ts: existingPt?.ts || dateTs };
+          if (existingIdx >= 0) rawPoints[existingIdx] = { ...existingPt, ...newData }; else rawPoints.push(newData);
+        } else {
+          const price = parseFloat(patchItem);
+          if (!isNaN(price)) {
+            if (existingIdx >= 0) rawPoints[existingIdx] = { ...existingPt, close: price, high: Math.max(existingPt.high ?? price, price), low: Math.min(existingPt.low ?? price, price), isManual: true };
+            else rawPoints.push({ date, close: price, open: price, high: price, low: price, volume: 0, isManual: true, ts: dateTs });
+          }
+        }
+      });
+
+      rawPoints.sort((a, b) => a.date.localeCompare(b.date));
+      const processedData = processTechnicalData(rawPoints);
+      const lastDate = processedData[processedData.length - 1]?.date || '無';
+      const ms = Math.round(performance.now() - t0);
+      addLog(
+        backfilledDates.length > 0 ? 'warn' : 'ok',
+        'HISTORY',
+        `${symbol} (${tf}) 載入 ${processedData.length} 筆，最新日 ${lastDate}，來源 ${histSource} (${ms}ms)${backfilledDates.length > 0 ? `｜已自動補齊：${backfilledDates.join(', ')}` : ''}`
+      );
+
+      setHistoricalData(prev => ({ ...prev, [`${symbol}_${tf}`]: processedData }));
+      if (activeHistorySymbolRef.current === symbol) { setHistoryLoading(false); applyExistingReportForSymbol(symbol, aiAnalysisType); }
     } catch (err) {
+      addLog('error', 'HISTORY', `${symbol} (${tf}) 抓取失敗：${err.message}`);
       if (activeHistorySymbolRef.current === symbol) { setHistoryError(String(err.message)); setIsAiSummarizing(false); }
     } finally {
       if (activeHistorySymbolRef.current === symbol) { setHistoryLoading(false); }
     }
   };
+  
   useEffect(() => {
     if (activeTab === 'history' && selectedHistorySymbol) {
       if (activeHistorySymbolRef.current !== selectedHistorySymbol) activeHistorySymbolRef.current = selectedHistorySymbol;
@@ -3784,14 +4102,21 @@ ${signalRules}
     }
     try {
       const Papa = await loadPapaParse();
+	  const fetchUrlWithBust = cleanUrl + (cleanUrl.includes('?') ? '&' : '?') + `_t=${Date.now()}`;
+	  addLog('info', 'SHEET', `開始讀取 Google 試算表帳本 CSV...`);
       let csvText = null;
-      try { const res = await fetch(cleanUrl, { method: 'GET', credentials: 'omit', cache: 'no-store' }); if (res.ok) csvText = await res.text(); } catch (e) {}
-      if (!csvText || (csvText && String(csvText).trim().toLowerCase().startsWith('<html'))) csvText = await smartFetch(cleanUrl, 'text', 8000);
+      try { 
+		const res = await fetch(fetchUrlWithBust, { method: 'GET', credentials: 'omit', cache: 'no-store' }); if (res.ok) csvText = await res.text(); 
+		} catch (e) {
+			addLog('error', 'SHEET', `帳本讀取失敗：${e.message}`);
+		}
+      if (!csvText || (csvText && String(csvText).trim().toLowerCase().startsWith('<html'))) csvText = await smartFetch(fetchUrlWithBust, 'text', 8000);
       const processCSVResults = (results) => {
         if (results.data && results.data.length > 0) {
           const validData = results.data.filter(row => row['標的'] && row['價格']);
           if (validData.length === 0) throw new Error('CSV 中找不到資料');
           setRawData(validData);
+		  addLog('ok', 'SHEET', `帳本載入完成：共 ${validData.length} 筆交易紀錄`);
           setInvestmentSettings(prev => {
             const updated = { ...prev };
             validData.forEach(row => {
@@ -3958,7 +4283,14 @@ ${signalRules}
     if (savedRightSide) { try { setRightSideStates(JSON.parse(savedRightSide)); } catch (e) {} }
     if (savedYieldRocPaused !== null) setYieldRocPaused(savedYieldRocPaused === 'true');
     if (savedSyncedReports) {
-      try { const parsed = JSON.parse(savedSyncedReports); cloudReportsRef.current = parsed; setCloudReports(parsed); } catch(e) {}
+      try {
+        const parsed = JSON.parse(savedSyncedReports);
+        Object.keys(parsed).forEach(k => {
+          if (parsed[k]?.time) parsed[k].time = formatReportTimeTaipei(parsed[k].time);
+        });
+        cloudReportsRef.current = parsed;
+        setCloudReports(parsed);
+      } catch(e) {}
     }
     const isValidModel = AVAILABLE_MODELS.some(m => m.id === savedModel); setSelectedModel(savedModel && isValidModel ? savedModel : AVAILABLE_MODELS[0].id);
     if (savedDiscount) setFeeDiscount(parseFloat(savedDiscount)); if (savedSort) setSortConfig(JSON.parse(savedSort)); if (savedOrder) setCustomOrder(JSON.parse(savedOrder)); if (savedProxyUrl) setCustomProxyUrl(savedProxyUrl); if (savedManualKLines) setManualKLinesState(JSON.parse(savedManualKLines));
@@ -4103,7 +4435,7 @@ ${signalRules}
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex items-center justify-between h-16">
           <div className="flex items-center">
             <div className="bg-blue-600 p-2 rounded-lg"><TrendingUp className="h-6 w-6 text-white" /></div>
-            <span className="ml-3 text-xl font-bold tracking-wider">Alpha 投資戰情室 <span className="text-xs font-mono text-blue-400 bg-blue-950/60 px-2 py-0.5 rounded border border-blue-500/30 ml-1">V58.2</span></span>
+            <span className="ml-3 text-xl font-bold tracking-wider">Alpha 投資戰情室 <span className="text-xs font-mono text-blue-400 bg-blue-950/60 px-2 py-0.5 rounded border border-blue-500/30 ml-1">V58.3</span></span>
             {usdRate !== 1 && <span className="ml-4 text-xs bg-slate-700 px-2 py-1 rounded text-slate-300 flex items-center"><Globe className="w-3 h-3 mr-1"/> USD/TWD: {usdRate.toFixed(2)}</span>}
           </div>
           <div className="flex space-x-4">{['overview', 'history', 'chat', 'holdings', 'config'].map(tab => (<button key={tab} onClick={() => setActiveTab(tab)} className={`px-3 py-2 rounded-md text-sm font-medium transition-colors ${activeTab === tab ? 'bg-slate-900 text-blue-400' : 'text-slate-300 hover:bg-slate-700'}`}>{tab === 'overview' ? '資產總覽' : tab === 'history' ? '歷史走勢' : tab === 'chat' ? 'AI 助理' : tab === 'holdings' ? '持股明細' : '設定'}</button>))}</div>
@@ -5300,9 +5632,39 @@ ${signalRules}
               <button onClick={handleFetchButton} disabled={loading} className={`w-full flex justify-center py-3 px-4 border border-transparent rounded-md shadow-sm text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 transition-colors ${loading ? 'opacity-50 cursor-not-allowed' : ''}`}>{loading ? '資料載入中...' : '儲存設定並匯入更新股價'}</button>
             </div>
             <div className="pt-4 border-t border-slate-700 mt-8">
-              <h4 className="text-sm font-semibold text-slate-300 mb-2 flex items-center"><Activity className="w-4 h-4 mr-2 text-slate-400" /> 系統執行日誌 (Logs)</h4>
-              <div ref={logsContainerRef} className="bg-slate-900 border border-slate-700 rounded-md p-3 h-48 overflow-y-auto text-[10px] font-mono whitespace-pre-wrap custom-scrollbar">
-                {appLogs.length > 0 ? appLogs.map((log, i) => (<div key={i} className={`mb-1 ${log.level === 'error' ? 'text-red-400' : log.level === 'warn' ? 'text-yellow-400' : 'text-slate-400'}`}><span className="text-slate-500 mr-2">[{log.time}]</span>{log.msg}</div>)) : <div className="text-slate-600 italic">暫無日誌紀錄...</div>}
+              <div className="flex items-center justify-between mb-2">
+                <h4 className="text-sm font-semibold text-slate-300 flex items-center">
+                  <Activity className="w-4 h-4 mr-2 text-cyan-400" />
+                  系統執行日誌 (Logs)
+                  <span className="ml-2 text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-700 text-slate-300">{appLogs.length} 筆</span>
+                </h4>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => {
+                      const text = appLogs.map(l => `[${l.time}] [${l.level.toUpperCase()}] ${l.msg}`).join('\n');
+                      navigator.clipboard?.writeText(text).then(() => setToast('✅ 已複製系統日誌至剪貼簿')).catch(() => setToast('複製失敗'));
+                    }}
+                    disabled={appLogs.length === 0}
+                    className="text-[11px] px-2 py-1 rounded bg-slate-700 hover:bg-slate-600 text-slate-200 disabled:opacity-40 transition-colors"
+                  >
+                    複製日誌
+                  </button>
+                  <button
+                    onClick={() => { setAppLogs([]); setToast('已清除畫面日誌'); }}
+                    disabled={appLogs.length === 0}
+                    className="text-[11px] px-2 py-1 rounded bg-rose-950/70 hover:bg-rose-900 border border-rose-500/40 text-rose-300 disabled:opacity-40 transition-colors"
+                  >
+                    清除
+                  </button>
+                </div>
+              </div>
+              <div ref={logsContainerRef} className="bg-slate-900 border border-slate-700 rounded-md p-3 h-56 overflow-y-auto text-[11px] font-mono whitespace-pre-wrap custom-scrollbar">
+                {appLogs.length > 0 ? appLogs.map((log, i) => (
+                  <div key={i} className={`mb-1 leading-relaxed ${log.level === 'error' ? 'text-red-400' : log.level === 'warn' ? 'text-amber-300' : log.level === 'ok' ? 'text-emerald-400' : 'text-slate-300'}`}>
+                    <span className="text-slate-500 mr-2">[{log.time}]</span>
+                    {log.msg}
+                  </div>
+                )) : <div className="text-slate-600 italic">暫無日誌紀錄...</div>}
               </div>
             </div>
           </div>
