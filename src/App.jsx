@@ -2851,7 +2851,7 @@ const App = () => {
               if (hasCompleteFredData(gasResult) && hasExtendedMetrics(gasResult)) {
                 const enrichedGas = { ...gasResult, _source: dataSource };
                 setMacroData(enrichedGas);
-				addLog('ok', 'MACRO', 總經數據已更新（來源：${dataSource}，更新時間：${enrichedGas.updatedAt}）);
+				addLog('ok', 'MACRO', `總經數據已更新（來源：${dataSource}，更新時間：${enrichedGas.updatedAt}）`);
                 localStorage.setItem('alpha_macro_data_cache', JSON.stringify({ cacheDate: today, data: enrichedGas }));
                 localStorage.setItem('alpha_macro_last_valid', JSON.stringify(enrichedGas));
                 setMacroLoading(false);
@@ -3184,7 +3184,7 @@ const App = () => {
     const newPrices = { ...realTimePrices }; const newEtfData = { ...etfExtraData };
     const misPriceMap = {}; const misPrevPriceMap = {}; const misTimeMap = {}; const misEtfNavMap = {}; const misEtfPriceMap = {};
     try {
-	  addLog('info', 'PRICE', 開始更新 ${symbolsToFetchList.length} 檔標的與匯率/殖利率即時報價...);
+	  addLog('info', 'PRICE', '開始更新 ${symbolsToFetchList.length} 檔標的與匯率/殖利率即時報價...');
       if (signal.aborted) throw new Error('AbortError');
       const [twseEodRes, tpexEodRes] = await Promise.all([
         withTimer("TWSE_EOD", () => fetchOfficialDataWithDegradation('https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL', signal)),
@@ -3806,12 +3806,12 @@ ${signalRules}
         }
       } catch (err) { 
         if (activeHistorySymbolRef.current === symbol) {
-		  addLog('error', 'AI', ${symbol} 分析失敗：${err.message});
+		  addLog('error', 'AI', '${symbol} 分析失敗：${err.message}');
           setAiSummary(String(err.message).includes('AbortError') || signal.aborted ? "已手動中斷 AI 分析。" : `分析暫時無法使用: ${err.message}`); 
         }
       } 
     } catch(err) { 
-	  addLog('error', 'AI', ${symbol} 分析失敗：${err.message});
+	  addLog('error', 'AI', '${symbol} 分析失敗：${err.message}');
       if (activeHistorySymbolRef.current === symbol) setAiSummary(`分析發生嚴重錯誤: ${err.message}`); 
     } finally { 
       if (activeHistorySymbolRef.current === symbol) { setIsAiSummarizing(false); setAiProgressMsg(''); }
@@ -4105,11 +4105,12 @@ ${signalRules}
 	  const fetchUrlWithBust = cleanUrl + (cleanUrl.includes('?') ? '&' : '?') + `_t=${Date.now()}`;
 	  addLog('info', 'SHEET', `開始讀取 Google 試算表帳本 CSV...`);
       let csvText = null;
-      try { 
-		const res = await fetch(fetchUrlWithBust, { method: 'GET', credentials: 'omit', cache: 'no-store' }); if (res.ok) csvText = await res.text(); 
-		} catch (e) {
-			addLog('error', 'SHEET', `帳本讀取失敗：${e.message}`);
-		}
+      try {
+        const res = await fetch(fetchUrlWithBust, { method: 'GET', credentials: 'omit', cache: 'no-store' });
+        if (res.ok) csvText = await res.text();
+      } catch (e) {
+        addLog('warn', 'SHEET', `直連帳本 CSV 受限，切換 Proxy 備援讀取...`);
+      }
       if (!csvText || (csvText && String(csvText).trim().toLowerCase().startsWith('<html'))) csvText = await smartFetch(fetchUrlWithBust, 'text', 8000);
       const processCSVResults = (results) => {
         if (results.data && results.data.length > 0) {
@@ -4148,7 +4149,10 @@ ${signalRules}
       } else {
         Papa.parse(cleanUrl, { download: true, header: true, skipEmptyLines: true, complete: processCSVResults, error: (err) => { setError(`全部讀取皆失敗: ${err.message}`); setLoading(false); } });
       }
-    } catch (e) { setError(`讀取失敗: ${e.message}`); setLoading(false); }
+    } catch (e) { 
+	  addLog('error', 'SHEET', `帳本讀取失敗：${e.message}`);
+      setError(`讀取失敗: ${e.message}`);
+      setLoading(false); }
   };
   const handleFetchButton = () => { 
     localStorage.setItem('gemini_api_key', geminiApiKey); localStorage.setItem('gemini_model', selectedModel); localStorage.setItem('fee_discount', feeDiscount); localStorage.setItem('custom_proxy_url', customProxyUrl); localStorage.setItem('gas_webapp_url', gasWebAppUrl); localStorage.setItem('investment_report_sheet_url', reportSheetUrl); localStorage.setItem('investment_sort_config', JSON.stringify(sortConfig));
