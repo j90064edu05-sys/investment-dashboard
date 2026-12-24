@@ -15,8 +15,11 @@ import {
 } from 'lucide-react';
 
 /**
- * Alpha 投資戰情室 - 雲端自動 AI 分析引擎 (V58.3 帳本閉環與波段狀態機完整版)
- *
+ * Alpha 投資戰情室 - 雲端自動 AI 分析引擎 (V58.4 帳本閉環與波段狀態機完整版)
+ * * [V58.4 核心升級]
+ * 1. 支援「現金/高利率定存」交易明細類別：
+ *    - 新增 isCashOrDepositForGas(category, symbol) 統一辨識「現金/高利率定存」、「定存」、「現金」、「活存」、「-TD」、「-CASH」等防禦型資產。
+ *    - 雲端帳本重播 (buildLedgerMapForGas)、自動排程 (runAutoAnalysis) 與觀察名單 (readWatchlistFromSheet) 自動略過現金／定存項目，避免浪費 Yahoo／Gemini 額度並與前端總資產計算保持一致。
  * [V58.3 核心升級]
  * 1. 觀察名單雲端分頁與自動投資評估 (AI_觀察名單)：
  *    - 新增「AI_觀察名單」分頁 (標的 / 名稱 / 類別 / 加入時間 / 備註)，支援從網頁端新增／移除，亦可直接在 Google 試算表手動增修。
@@ -56,10 +59,11 @@ const STRATEGY_CONFIG = {
 };
 
 const CATEGORY_STYLES = {
-  '股票': { color: '#3B82F6', badge: 'bg-blue-900 text-blue-200' },        
-  '債券': { color: '#A855F7', badge: 'bg-purple-900 text-purple-200' },    
-  '定存': { color: '#22C55E', badge: 'bg-green-900 text-green-200' },      
-  'default': { color: '#64748B', badge: 'bg-slate-700 text-slate-300' }    
+  '股票': { color: '#3B82F6', badge: 'bg-blue-900 text-blue-200' },
+  '債券': { color: '#A855F7', badge: 'bg-purple-900 text-purple-200' },
+  '現金/高利率定存': { color: '#10B981', badge: 'bg-emerald-900 text-emerald-200' },
+  '定存': { color: '#22C55E', badge: 'bg-green-900 text-green-200' },
+  'default': { color: '#64748B', badge: 'bg-slate-700 text-slate-300' }
 };
 
 const AVAILABLE_MODELS = [
@@ -184,10 +188,34 @@ const SirenBeacon = ({ level = 'green' }) => {
 };
 
 // 工具函式：資產判斷與日期正規化
+const isCashOrDeposit = (category = '', symbol = '') => {
+  const c = String(category || '').trim();
+  const s = String(symbol || '').trim().toUpperCase();
+  return (
+    c === '定存' ||
+    c === '現金/高利率定存' ||
+    c.includes('現金') ||
+    c.includes('定存') ||
+    c.includes('活存') ||
+    s === '定存' ||
+    s === '現金' ||
+    s === 'CASH' ||
+    s.includes('-TD') ||
+    s.includes('-CASH')
+  );
+};
+
+const getCashCurrencyCode = (symbol = '') => {
+  const s = String(symbol || '').trim().toUpperCase();
+  const m = s.match(/^([A-Z]{3})-(TD|CASH)$/);
+  return m ? m[1] : null;
+};
+
 const isUsAsset = (symbol) => {
-  if (!symbol || symbol === '定存' || symbol.includes('-TD') || symbol === 'TWD=X' || symbol.startsWith('^')) return false;
+  if (!symbol || isCashOrDeposit('', symbol) || symbol === 'TWD=X' || symbol.startsWith('^')) return false;
   return !symbol.includes('.TW') && !symbol.includes('.TWO');
 };
+
 
 const detectAssetType = (symbol = '', name = '', category = '') => {
   const s = String(symbol).toUpperCase();
@@ -386,7 +414,7 @@ const detectTrailingTierFromText = (rawDirection, rawStrategy) => {
   };
 };
 
-// V58：移動加權平均帳本閉環引擎（與 GAS buildLedgerMapForGas 100% 同步）
+// V58.4：移動加權平均帳本閉環引擎（完整支援「現金/高利率定存」加總與外幣即時換匯）
 const computePortfolioLedger = (rows = [], pricesMap = {}, extraMap = {}, feeDiscount = 1) => {
   const currentUsdRate = pricesMap['TWD=X'] || 30;
   const currentMonthPrefix = getTodayDate().substring(0, 7);
@@ -395,13 +423,27 @@ const computePortfolioLedger = (rows = [], pricesMap = {}, extraMap = {}, feeDis
   rows.forEach((item, index) => {
     const symbol = String(item['標的'] || '').trim();
     if (!symbol) return;
+    const category = String(item['類別'] || '股票').trim();
+    const isCashDeposit = isCashOrDeposit(category, symbol);
     const rawDate = normalizeDateStr(item['日期']);
     const rawDir = item['方向'] ?? item['交易方向'] ?? item['買賣'] ?? item['動作'] ?? '';
     const strat = String(item['策略'] || '').trim();
-    const rawShares = parseFloat(item['股數']) || 0;
-    const priceRaw = Math.abs(parseFloat(item['價格']) || 0);
+    let rawShares = parseFloat(item['股數']) || 0;
+    let priceRaw = Math.abs(parseFloat(item['價格']) || 0);
     const amountRaw = Math.abs(parseFloat(item['金額']) || 0);
     const direction = parseTradeDirection(rawDir, rawShares, strat);
+
+    // 現金/高利率定存防呆：若僅填「金額」未填價格或股數，自動以單價 1、股數=金額 計算
+    if (isCashDeposit) {
+      if (Math.abs(rawShares) <= SHARE_EPSILON && priceRaw <= 0 && amountRaw > 0) {
+        rawShares = amountRaw;
+        priceRaw = 1;
+      } else if (Math.abs(rawShares) > SHARE_EPSILON && priceRaw <= 0 && amountRaw > 0) {
+        priceRaw = amountRaw / Math.abs(rawShares);
+      } else if (Math.abs(rawShares) <= SHARE_EPSILON && priceRaw > 0) {
+        rawShares = 1;
+      }
+    }
 
     if (!bySymbol.has(symbol)) bySymbol.set(symbol, []);
     bySymbol.get(symbol).push({
@@ -434,25 +476,28 @@ const computePortfolioLedger = (rows = [], pricesMap = {}, extraMap = {}, feeDis
     const sample = sorted[sorted.length - 1];
     const category = sample['類別'] || '股票';
     const name = sample['名稱'] || symbol;
-    const isTD = category === '定存' && symbol.includes('-TD');
-    const isUS = isUsAsset(symbol) || isTD;
+    const isCashDeposit = isCashOrDeposit(category, symbol);
+    const cashCurrency = isCashDeposit ? getCashCurrencyCode(symbol) : null;
+    const isForeignCash = Boolean(isCashDeposit && cashCurrency && cashCurrency !== 'TWD');
+    const isTD = Boolean(isCashDeposit && cashCurrency);
+    const isUS = isUsAsset(symbol) || isForeignCash;
 
     let fxRate = 1;
+    let fxTicker = null;
     let currentPriceRaw = sample.priceRaw;
-    if (isTD) {
-      const currency = symbol.replace('-TD', '');
-      if (currency === 'TWD') fxRate = 1;
-      else {
-        const ticker = currency === 'USD' ? 'TWD=X' : `${currency}TWD=X`;
-        fxRate = pricesMap[ticker] || 1;
-      }
+    if (isForeignCash) {
+      fxTicker = cashCurrency === 'USD' ? 'TWD=X' : `${cashCurrency}TWD=X`;
+      fxRate = pricesMap[fxTicker] || (cashCurrency === 'USD' ? currentUsdRate : 1);
+      currentPriceRaw = 1;
+    } else if (isCashDeposit) {
+      fxRate = 1;
       currentPriceRaw = 1;
     } else if (isUS) {
       fxRate = currentUsdRate;
       currentPriceRaw = pricesMap?.[symbol] || sample.priceRaw;
     } else {
       fxRate = 1;
-      currentPriceRaw = category === '定存' ? sample.priceRaw : (pricesMap?.[symbol] || sample.priceRaw);
+      currentPriceRaw = pricesMap?.[symbol] || sample.priceRaw;
     }
 
     const state = {
@@ -461,6 +506,8 @@ const computePortfolioLedger = (rows = [], pricesMap = {}, extraMap = {}, feeDis
       category,
       isUS,
       isTD,
+      isCashDeposit,
+      isForeignCash,
       shares: 0,
       costBasisRaw: 0,
       costBasisTwd: 0,
@@ -505,7 +552,7 @@ const computePortfolioLedger = (rows = [], pricesMap = {}, extraMap = {}, feeDis
         if (r.dateStr && (!state.lastBuyDate || r.dateStr > state.lastBuyDate)) {
           state.lastBuyDate = r.dateStr;
         }
-        if (r.dateStr && r.dateStr.startsWith(currentMonthPrefix)) {
+        if (r.dateStr && r.dateStr.startsWith(currentMonthPrefix) && !isCashDeposit) {
           if (r.strat === '基礎買入' || r.strat.includes('基礎')) state.hasBoughtThisMonth = true;
           if (r.priceRaw > state.maxPriceThisMonth) state.maxPriceThisMonth = r.priceRaw;
           if (r.strat && !r.strat.includes('基礎') && r.strat !== '定存') state.addOnCountThisMonth += 1;
@@ -566,12 +613,17 @@ const computePortfolioLedger = (rows = [], pricesMap = {}, extraMap = {}, feeDis
     state.hasPosition = state.shares > SHARE_EPSILON;
     totalRealizedPnlTwd += state.realizedPnlTwd;
 
-    const currentPriceTwd = currentPriceRaw * fxRate;
-    const marketValueTwd = state.hasPosition ? (state.shares * currentPriceTwd) : 0;
+    const currentPriceTwd = isCashDeposit && !isForeignCash
+      ? (state.hasPosition && state.shares > SHARE_EPSILON ? (state.costBasisTwd / state.shares) : 1)
+      : (currentPriceRaw * fxRate);
+    const marketValueTwd = !state.hasPosition
+      ? 0
+      : (isCashDeposit && !isForeignCash ? state.costBasisTwd : (state.shares * currentPriceTwd));
+
     const assetType = detectAssetType(symbol, name, category);
     let taxRate = 0;
     let feeRate = 0;
-    if (!isUS && category !== '定存' && state.hasPosition) {
+    if (!isUS && !isCashDeposit && state.hasPosition) {
       feeRate = 0.001425 * feeDiscount;
       if (assetType === 'ETF') taxRate = 0.001;
       else if (assetType === 'BOND') taxRate = 0;
@@ -591,6 +643,8 @@ const computePortfolioLedger = (rows = [], pricesMap = {}, extraMap = {}, feeDis
       日期: state.latestTxDate,
       isUS,
       isTD,
+      isCashDeposit,
+      isForeignCash,
       hasPosition: state.hasPosition,
       shares: state.shares,
       costBasis: state.costBasisTwd,
@@ -598,7 +652,7 @@ const computePortfolioLedger = (rows = [], pricesMap = {}, extraMap = {}, feeDis
       buyPrice: isUS ? state.avgCostRaw : state.avgCostTwd,
       buyPriceRaw: state.avgCostRaw,
       currentPrice: isUS ? currentPriceRaw : currentPriceTwd,
-      currentPriceRaw,
+      currentPriceRaw: isCashDeposit && !isForeignCash ? currentPriceTwd : currentPriceRaw,
       marketValue: marketValueTwd,
       grossProfit,
       estimateFee,
@@ -619,9 +673,9 @@ const computePortfolioLedger = (rows = [], pricesMap = {}, extraMap = {}, feeDis
       hasBoughtThisMonth: state.hasBoughtThisMonth,
       maxPriceThisMonth: state.maxPriceThisMonth,
       addOnCountThisMonth: state.addOnCountThisMonth,
-      isRealData: !!(pricesMap?.[symbol] || (isTD && pricesMap?.[symbol.replace('-TD', '') === 'USD' ? 'TWD=X' : `${symbol.replace('-TD', '')}TWD=X`])),
+      isRealData: !!(pricesMap?.[symbol] || (fxTicker && pricesMap?.[fxTicker])),
       priceDate: extraMap[symbol]?.dateStr,
-      priceSource: extraMap[symbol]?.priceSource
+      priceSource: extraMap[symbol]?.priceSource || (isForeignCash ? `匯率(${fxRate.toFixed(2)})` : (isCashDeposit ? '本金' : undefined))
     };
 
     ledgerMap[symbol] = state;
@@ -631,7 +685,6 @@ const computePortfolioLedger = (rows = [], pricesMap = {}, extraMap = {}, feeDis
 
   return { ledgerMap, activeHoldings, clearedHoldings, totalRealizedPnlTwd };
 };
-
 
 // 動態波動度濾網 (Volatility-Adjusted Sizing)：VIX > 25 時自動將金字塔加碼間距擴大 1.5 倍
 const getVolatilityFilter = (m) => {
@@ -1221,6 +1274,276 @@ const EconomicCycleDashboard = ({ macroData, advice, macroLoading, onRefresh, yi
               )}
             </div>
           </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+// V58.4：依總經景氣定位與總經濾網計算 4 大資產目標比例與實際籌碼差異
+const evaluateMacroTargetAllocation = ({
+  macroData,
+  advice,
+  yieldRocPaused = false,
+  holdings = [],
+  investmentSettings = {}
+}) => {
+  const volFilter = getVolatilityFilter(macroData);
+  const regime = evaluateMacroRegimeFilters(macroData, yieldRocPaused);
+  const phase = advice?.cyclePhase || 'EXPANSION';
+  const tone = advice?.positionTone || 'yellow';
+
+  let base = { MARKET_CORE: 40, THEME_SATELLITE: 15, BOND_CORE: 25, CASH_DEPOSIT: 20 };
+  let baseReason = '溫和擴張（股債均衡）';
+
+  if (phase === 'RECOVERY') {
+    base = { MARKET_CORE: 50, THEME_SATELLITE: 25, BOND_CORE: 15, CASH_DEPOSIT: 10 };
+    baseReason = '寬鬆復甦（積極偏多、拉高核心與衛星持股）';
+  } else if (phase === 'DEPRESSION') {
+    base = { MARKET_CORE: 25, THEME_SATELLITE: 5, BOND_CORE: 35, CASH_DEPOSIT: 35 };
+    baseReason = '景氣築底（現金為王＋佈局長債鎖高息）';
+  } else if (phase === 'RECESSION') {
+    base = { MARKET_CORE: 25, THEME_SATELLITE: 5, BOND_CORE: 40, CASH_DEPOSIT: 30 };
+    baseReason = '衰退警戒（高度防禦、大幅降衛星並重倉債券與現金）';
+  } else if (tone === 'red') {
+    base = { MARKET_CORE: 35, THEME_SATELLITE: 10, BOND_CORE: 25, CASH_DEPOSIT: 30 };
+    baseReason = '高通膨／高利率修正警戒（收斂衛星、拉高現金／高利定存防禦）';
+  } else if (tone === 'green') {
+    base = { MARKET_CORE: 45, THEME_SATELLITE: 20, BOND_CORE: 20, CASH_DEPOSIT: 15 };
+    baseReason = '穩健擴張順風區（偏多持有、適度留現金）';
+  }
+
+  const targets = { ...base };
+  const tilts = [];
+
+  // 戰術微調 1：高波動 (VIX > 25) 減碼衛星轉進現金/高利定存
+  if (volFilter.isHighVol) {
+    const delta = Math.min(5, Math.max(0, targets.THEME_SATELLITE - 5));
+    if (delta > 0) {
+      targets.THEME_SATELLITE -= delta;
+      targets.CASH_DEPOSIT += delta;
+      tilts.push(`VIX>${25}高波動：衛星 -${delta}% → 現金/高利定存 +${delta}%`);
+    }
+  }
+
+  // 戰術微調 2：10Y 殖利率急升 (ROC暫緩) 或高利率熊陡 -> 減債轉高利定存；降息牛陡 -> 現金轉債券
+  if (regime.isYieldRocPaused || (regime.spreadRegime === 'BEAR_STEEPENER' && regime.y10Val !== null && regime.y10Val >= 4.5)) {
+    const delta = Math.min(5, Math.max(0, targets.BOND_CORE - 10));
+    if (delta > 0) {
+      targets.BOND_CORE -= delta;
+      targets.CASH_DEPOSIT += delta;
+      tilts.push(`高利率/ROC急升：債券 -${delta}% → 現金/高利定存 +${delta}%`);
+    }
+  } else if (regime.spreadRegime === 'BULL_STEEPENER' && !regime.isYieldRocPaused) {
+    const delta = Math.min(5, Math.max(0, targets.CASH_DEPOSIT - 10));
+    if (delta > 0) {
+      targets.CASH_DEPOSIT -= delta;
+      targets.BOND_CORE += delta;
+      tilts.push(`降息牛陡情境：現金 -${delta}% → 債券核心 +${delta}%`);
+    }
+  }
+
+  const actualValues = { MARKET_CORE: 0, THEME_SATELLITE: 0, BOND_CORE: 0, CASH_DEPOSIT: 0 };
+  const itemCounts = { MARKET_CORE: 0, THEME_SATELLITE: 0, BOND_CORE: 0, CASH_DEPOSIT: 0 };
+
+  holdings.forEach(item => {
+    const mv = Number(item.marketValue) || 0;
+    if (item.isCashDeposit || isCashOrDeposit(item['類別'], item['標的'])) {
+      actualValues.CASH_DEPOSIT += mv;
+      itemCounts.CASH_DEPOSIT += 1;
+    } else {
+      const pId = resolveStrategyProfile(item['標的'], item['名稱'], item['類別'], investmentSettings[item['標的']]);
+      if (actualValues[pId] !== undefined) {
+        actualValues[pId] += mv;
+        itemCounts[pId] += 1;
+      } else {
+        actualValues.MARKET_CORE += mv;
+        itemCounts.MARKET_CORE += 1;
+      }
+    }
+  });
+
+  const totalValue = Object.values(actualValues).reduce((a, b) => a + b, 0);
+
+  const metaList = [
+    { id: 'MARKET_CORE', label: '核心股票', sub: '市值型核心', colorHex: '#3B82F6', textClass: 'text-blue-300', barClass: 'bg-blue-500', borderClass: 'border-blue-500/40' },
+    { id: 'THEME_SATELLITE', label: '衛星股票', sub: '主題型衛星', colorHex: '#F97316', textClass: 'text-orange-300', barClass: 'bg-orange-500', borderClass: 'border-orange-500/40' },
+    { id: 'BOND_CORE', label: '債券核心', sub: '債券型核心', colorHex: '#A855F7', textClass: 'text-purple-300', barClass: 'bg-purple-500', borderClass: 'border-purple-500/40' },
+    { id: 'CASH_DEPOSIT', label: '現金/高利率定存', sub: '防禦與低接彈藥', colorHex: '#10B981', textClass: 'text-emerald-300', barClass: 'bg-emerald-500', borderClass: 'border-emerald-500/40' }
+  ];
+
+  const buckets = metaList.map(m => {
+    const targetPct = targets[m.id];
+    const actualValue = actualValues[m.id];
+    const actualPct = totalValue > 0 ? (actualValue / totalValue) * 100 : 0;
+    const targetValue = (totalValue * targetPct) / 100;
+    const diffPct = actualPct - targetPct;
+    const adjustAmount = targetValue - actualValue; // > 0 需增持, < 0 需減碼
+    let status = 'BALANCED';
+    if (diffPct >= 3) status = 'OVERWEIGHT';
+    else if (diffPct <= -3) status = 'UNDERWEIGHT';
+    return {
+      ...m,
+      count: itemCounts[m.id],
+      targetPct,
+      actualPct,
+      actualValue,
+      targetValue,
+      diffPct,
+      adjustAmount,
+      status
+    };
+  });
+
+  return { baseReason, tilts, totalValue, buckets };
+};
+
+// V58.4：首頁總經動態目標配置 vs. 目前籌碼差異面板
+const TargetAllocationPanel = ({ allocationPlan, advice }) => {
+  if (!allocationPlan) return null;
+  const { baseReason, tilts, totalValue, buckets } = allocationPlan;
+
+  return (
+    <div className="bg-gradient-to-br from-slate-800/95 via-slate-850 to-slate-900 p-4 sm:p-6 rounded-2xl border border-slate-700/80 shadow-xl space-y-4">
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-2 border-b border-slate-700/70 pb-3">
+        <div>
+          <h3 className="text-base sm:text-xl font-bold text-white flex items-center gap-2">
+            <Target className="w-5 h-5 text-emerald-400" />
+            總經動態目標配置 vs. 目前籌碼差異
+          </h3>
+          <p className="text-xs text-slate-400 mt-1">
+            基準依據：<span className="text-cyan-300 font-semibold">{advice?.positionLabel}</span> — {baseReason}
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {tilts.length > 0 ? tilts.map((t, i) => (
+            <span key={i} className="text-[11px] px-2.5 py-1 rounded-full bg-amber-950/70 border border-amber-500/40 text-amber-200 font-medium">
+              ⚡ {t}
+            </span>
+          )) : (
+            <span className="text-[11px] px-2.5 py-1 rounded-full bg-slate-900 border border-slate-600 text-slate-300">
+              依景氣循環標準權重（±3% 內視為均衡）
+            </span>
+          )}
+        </div>
+      </div>
+
+      {/* 100% 堆疊比例對照條 */}
+      <div className="space-y-2 bg-slate-900/60 p-3.5 rounded-xl border border-slate-700/70">
+        <div>
+          <div className="flex justify-between text-[11px] text-slate-300 mb-1">
+            <span className="font-semibold">🎯 總經建議目標配置 (100%)</span>
+            <span className="font-mono text-slate-400">
+              {buckets.map(b => `${b.label} ${b.targetPct}%`).join(' ｜ ')}
+            </span>
+          </div>
+          <div className="w-full h-3.5 rounded-full overflow-hidden flex bg-slate-800 border border-slate-700">
+            {buckets.map(b => (
+              <div
+                key={`t-${b.id}`}
+                style={{ width: `${b.targetPct}%`, backgroundColor: b.colorHex }}
+                title={`${b.label} 目標 ${b.targetPct}%`}
+                className="h-full transition-all duration-500 first:rounded-l-full last:rounded-r-full"
+              />
+            ))}
+          </div>
+        </div>
+        <div>
+          <div className="flex justify-between text-[11px] text-slate-300 mb-1">
+            <span className="font-semibold">💼 目前實際籌碼分佈 (總資產 {formatCurrency(totalValue)})</span>
+            <span className="font-mono text-slate-400">
+              {buckets.map(b => `${b.label} ${b.actualPct.toFixed(1)}%`).join(' ｜ ')}
+            </span>
+          </div>
+          <div className="w-full h-3.5 rounded-full overflow-hidden flex bg-slate-800 border border-slate-700">
+            {totalValue > 0 ? buckets.map(b => (
+              <div
+                key={`a-${b.id}`}
+                style={{ width: `${Math.max(0, b.actualPct)}%`, backgroundColor: b.colorHex }}
+                title={`${b.label} 目前 ${b.actualPct.toFixed(1)}% (${formatCurrency(b.actualValue)})`}
+                className="h-full transition-all duration-500 opacity-90"
+              />
+            )) : <div className="w-full h-full bg-slate-700/50" />}
+          </div>
+        </div>
+      </div>
+
+      {/* 四大資產類別差異明細卡片 */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+        {buckets.map(b => {
+          const isOver = b.status === 'OVERWEIGHT';
+          const isUnder = b.status === 'UNDERWEIGHT';
+          const badgeClass = isOver
+            ? 'bg-rose-950/80 text-rose-300 border-rose-500/50'
+            : isUnder
+              ? 'bg-amber-950/80 text-amber-300 border-amber-500/50'
+              : 'bg-emerald-950/80 text-emerald-300 border-emerald-500/50';
+          const badgeText = isOver ? '超配・可調節' : isUnder ? '低配・待補齊' : '配置均衡';
+          return (
+            <div key={b.id} className={`bg-slate-900/75 rounded-xl p-3.5 border ${b.borderClass} flex flex-col justify-between gap-2.5`}>
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <div className={`text-sm font-bold ${b.textClass}`}>{b.label}</div>
+                  <div className="text-[10px] text-slate-400 mt-0.5">{b.sub}（目前 {b.count} 筆）</div>
+                </div>
+                <span className={`text-[10px] px-2 py-0.5 rounded border font-semibold whitespace-nowrap ${badgeClass}`}>
+                  {badgeText}
+                </span>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-baseline justify-between font-mono">
+                  <div>
+                    <span className="text-xl font-extrabold text-white">{b.actualPct.toFixed(1)}%</span>
+                    <span className="text-[11px] text-slate-400 ml-1">/ 目標 {b.targetPct}%</span>
+                  </div>
+                  <span className={`text-xs font-bold ${isOver ? 'text-rose-400' : isUnder ? 'text-amber-300' : 'text-emerald-400'}`}>
+                    {b.diffPct >= 0 ? '+' : ''}{b.diffPct.toFixed(1)}%
+                  </span>
+                </div>
+
+                {/* 單項進度條含目標標記線 */}
+                <div className="relative h-2 w-full bg-slate-800 rounded-full overflow-visible">
+                  <div
+                    className={`h-full rounded-full transition-all duration-500 ${b.barClass}`}
+                    style={{ width: `${Math.min(100, Math.max(0, b.actualPct))}%` }}
+                  />
+                  <div
+                    className="absolute -top-0.5 -bottom-0.5 w-0.5 bg-white shadow-[0_0_6px_#ffffff]"
+                    style={{ left: `${Math.min(100, b.targetPct)}%` }}
+                    title={`目標比例 ${b.targetPct}%`}
+                  />
+                </div>
+              </div>
+
+              <div className="border-t border-slate-700/60 pt-2 space-y-1 text-[11px]">
+                <div className="flex justify-between">
+                  <span className="text-slate-400">目前市值</span>
+                  <span className="font-mono text-slate-200">{formatCurrency(b.actualValue)}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-400">目標市值</span>
+                  <span className="font-mono text-slate-300">{formatCurrency(b.targetValue)}</span>
+                </div>
+                <div className="flex justify-between items-center pt-1 border-t border-slate-800">
+                  <span className="text-slate-400">籌碼調整建議</span>
+                  <span className={`font-mono font-bold ${isOver ? 'text-rose-300' : isUnder ? 'text-cyan-300' : 'text-emerald-300'}`}>
+                    {b.status === 'BALANCED'
+                      ? '維持現狀'
+                      : b.adjustAmount > 0
+                        ? `增持 +${formatCurrency(b.adjustAmount)}`
+                        : `減碼 -${formatCurrency(Math.abs(b.adjustAmount))}`}
+                  </span>
+                </div>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      {buckets.find(b => b.id === 'CASH_DEPOSIT')?.actualValue === 0 && (
+        <div className="text-[11px] text-emerald-200/90 bg-emerald-950/35 border border-emerald-500/30 rounded-lg px-3 py-2">
+          💡 提示：目前帳本尚未登錄「現金/高利率定存」部位。您可在 Google 試算表「工作表1」新增一列，將類別填為 <b>現金/高利率定存</b>、標的填如 <b>TWD-CASH</b>（或外幣 <b>USD-TD</b>）、金額填存款本金，即會自動加總進總資產並即時計算防禦水位差異。
         </div>
       )}
     </div>
@@ -2047,7 +2370,7 @@ const App = () => {
     console.log = (...args) => handleLog('info', originalLog, ...args);
     console.warn = (...args) => handleLog('warn', originalWarn, ...args);
     console.error = (...args) => handleLog('error', originalError, ...args);
-    addLog('ok', 'INIT', 'Alpha 投資戰情室 V58.3 系統日誌已啟動');
+    addLog('ok', 'INIT', 'Alpha 投資戰情室 V58.4 系統日誌已啟動');
     return () => { console.log = originalLog; console.warn = originalWarn; console.error = originalError; };
   }, [addLog]);
 
@@ -2194,8 +2517,8 @@ const App = () => {
   }, [watchlist, aggregatedHoldings, realTimePrices, etfExtraData]);
 
   const tradableSymbols = useMemo(() => {
-    const active = sortedHoldings.filter(h => h['類別'] !== '定存');
-    const cleared = clearedHoldings.filter(h => h['類別'] !== '定存');
+    const active = sortedHoldings.filter(h => !isCashOrDeposit(h['類別'], h['標的']));
+    const cleared = clearedHoldings.filter(h => !isCashOrDeposit(h['類別'], h['標的']));
     const existingSet = new Set([...active, ...cleared].map(h => String(h['標的']).toUpperCase()));
     const watchOnly = watchlistHoldings.filter(w => !existingSet.has(String(w['標的']).toUpperCase()));
     return [...active, ...cleared, ...watchOnly];
@@ -2528,7 +2851,7 @@ const App = () => {
       setToast('請輸入觀察標的代號（例如：2330.TW、0050.TW、NVDA）');
       return;
     }
-    if (sym === '定存' || sym.includes('-TD')) {
+    if (isCashOrDeposit(newWatchCategory, sym)) {
       setToast('觀察名單僅支援股票、ETF 與債券標的');
       return;
     }
@@ -3129,25 +3452,27 @@ const App = () => {
       const symbol = item['標的'];
       const category = item['類別'];
       const name = item['名稱'] || '';
-      const isTD = category === '定存' && symbol.includes('-TD');
-      const isUS = isUsAsset(symbol) || isTD; 
+	  const isCashDeposit = isCashOrDeposit(category, symbol);
+      const cashCurrency = isCashDeposit ? getCashCurrencyCode(symbol) : null;
+      const isTD = Boolean(isCashDeposit && cashCurrency);
+      const isUS = isUsAsset(symbol) || Boolean(isTD && cashCurrency !== 'TWD');
       let fxRate = 1; let currentPriceRaw = buyPriceRaw;
       if (isTD) {
-        const currency = symbol.replace('-TD', '');
+        const currency = cashCurrency;
         if (currency === 'TWD') { fxRate = 1; } else { const ticker = currency === 'USD' ? 'TWD=X' : `${currency}TWD=X`; fxRate = pricesMap[ticker] || 1; }
-        currentPriceRaw = 1; 
+        currentPriceRaw = 1;
       } else if (isUS) { fxRate = currentUsdRate; currentPriceRaw = pricesMap?.[symbol] || buyPriceRaw;
-      } else { fxRate = 1; currentPriceRaw = category === '定存' ? buyPriceRaw : (pricesMap?.[symbol] || buyPriceRaw); }
+      } else { fxRate = 1; currentPriceRaw = isCashDeposit ? buyPriceRaw : (pricesMap?.[symbol] || buyPriceRaw); }
       const buyPriceTwd = buyPriceRaw * fxRate; const currentPriceTwd = currentPriceRaw * fxRate; const costBasisTwd = costBasisRaw; 
       const marketValueTwd = shares * currentPriceTwd;
       const assetType = detectAssetType(symbol, name, category);
       let taxRate = 0; let feeRate = 0;
-      if (!isUS && category !== '定存') {
+      if (!isUS && !isCashDeposit) {
         feeRate = 0.001425 * feeDiscount;
         if (assetType === 'ETF') taxRate = 0.001; else if (assetType === 'BOND') taxRate = 0; else taxRate = 0.003; 
       }
-      const estimateFee = Math.round(marketValueTwd * feeRate); const estimateTax = category === '定存' ? 0 : Math.round(marketValueTwd * taxRate);
-      const feeFinal = category === '定存' ? 0 : estimateFee;
+      const estimateFee = Math.round(marketValueTwd * feeRate); const estimateTax = isCashDeposit ? 0 : Math.round(marketValueTwd * taxRate);
+      const feeFinal = isCashDeposit ? 0 : estimateFee;
       const grossProfit = marketValueTwd - costBasisTwd; const netProfit = grossProfit - feeFinal - estimateTax;
       const calculatedBuyPriceTwd = shares > 0 ? costBasisTwd / shares : 0; const roi = costBasisTwd > 0 ? netProfit / costBasisTwd : 0;
 
@@ -3173,7 +3498,18 @@ const App = () => {
       ...(Array.isArray(data) ? data.map(item => item['標的']) : []),
       ...activeWatchlist.map(w => w.symbol)
     ].filter(Boolean))];
-    const symbolsToFetchList = uniqueSymbols.filter(s => s !== '定存' && !s.includes('-TD'));
+    const cashSymbolSet = new Set(
+		(Array.isArray(data) ? data : [])
+		.filter(item => isCashOrDeposit(item['類別'], item['標的']))
+		.map(item => String(item['標的'] || '').trim()));
+	const symbolsToFetchList = uniqueSymbols.filter(s => !cashSymbolSet.has(s) && !isCashOrDeposit('', s));
+		cashSymbolSet.forEach(cs => {
+			const curr = getCashCurrencyCode(cs);
+			if (curr && curr !== 'TWD') {
+				const fxSym = curr === 'USD' ? 'TWD=X' : `${curr}TWD=X`;
+				if (!symbolsToFetchList.includes(fxSym)) symbolsToFetchList.push(fxSym);
+			}
+	});
     if (!symbolsToFetchList.includes('TWD=X')) symbolsToFetchList.push('TWD=X');
     if (!symbolsToFetchList.includes('^TNX')) symbolsToFetchList.push('^TNX');
     if (!symbolsToFetchList.includes('^TYX')) symbolsToFetchList.push('^TYX');
@@ -3184,7 +3520,7 @@ const App = () => {
     const newPrices = { ...realTimePrices }; const newEtfData = { ...etfExtraData };
     const misPriceMap = {}; const misPrevPriceMap = {}; const misTimeMap = {}; const misEtfNavMap = {}; const misEtfPriceMap = {};
     try {
-	  addLog('info', 'PRICE', '開始更新 ${symbolsToFetchList.length} 檔標的與匯率/殖利率即時報價...');
+	  addLog('info', 'PRICE', `開始更新 ${symbolsToFetchList.length} 檔標的與匯率/殖利率即時報價...`);
       if (signal.aborted) throw new Error('AbortError');
       const [twseEodRes, tpexEodRes] = await Promise.all([
         withTimer("TWSE_EOD", () => fetchOfficialDataWithDegradation('https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL', signal)),
@@ -3279,8 +3615,8 @@ const App = () => {
         newEtfData[symbol] = extra;
       });
       savePriceCache(newPrices, newEtfData);
-	  const fetchedCount = uniqueSymbols.filter(s => s !== '定存' && !s.includes('-TD') && newPrices[s] != null).length;
-      const missingList = uniqueSymbols.filter(s => s !== '定存' && !s.includes('-TD') && newPrices[s] == null);
+	  const fetchedCount = uniqueSymbols.filter(s => !cashSymbolSet.has(s) && !isCashOrDeposit('', s) && newPrices[s] != null).length;
+      const missingList = uniqueSymbols.filter(s => !cashSymbolSet.has(s) && !isCashOrDeposit('', s) && newPrices[s] == null);
       addLog(missingList.length > 0 ? 'warn' : 'ok', 'PRICE', `即時報價更新完成：成功 ${fetchedCount} 檔${missingList.length > 0 ? `｜失敗：${missingList.join(', ')}` : ''}`);
       setRealTimePrices(newPrices); setEtfExtraData(newEtfData); setHistoricalData({});
       setPriceLoading(false); setLastUpdated(new Date()); setLoadingMessage('更新即時股價中...'); 
@@ -3347,14 +3683,20 @@ const App = () => {
     setIsHealthChecking(true); setPortfolioHealth(null);
     const totalAsset = summary.totalValue;
     const allHoldingsWithPct = sortedHoldings.map(h => {
-      const pId = resolveStrategyProfile(h['標的'], h['名稱'], h['類別'], investmentSettings[h['標的']]);
-      return `${h['名稱']}(${h['標的']}/${STRATEGY_PROFILES[pId].label}): ${formatPercent(h.marketValue / totalAsset)}`;
+      const label = h.isCashDeposit
+        ? '現金/高利率定存'
+        : STRATEGY_PROFILES[resolveStrategyProfile(h['標的'], h['名稱'], h['類別'], investmentSettings[h['標的']])].label;
+      return `${h['名稱']}(${h['標的']}/${label}): ${formatPercent(h.marketValue / totalAsset)}`;
     }).join(', ');
     const allocationStr = allocationData.map(d => `${d.name} ${formatPercent(d.percentage)}`).join(', ');
+	const y10ValHealth = macroData?.us10Y?.value ?? (usBondYields['10Y'] ? Number(usBondYields['10Y']) : null);
+	const adviceHealth = evaluateMacroAdvice(macroData, y10ValHealth);
+	const targetPlanHealth = evaluateMacroTargetAllocation({macroData, advice: adviceHealth, yieldRocPaused, holdings: aggregatedHoldings, investmentSettings });
+	const targetGapStr = targetPlanHealth.buckets.map(b => `${b.label}: 目前${b.actualPct.toFixed(1)}%/目標${b.targetPct}%(差異${b.diffPct >= 0 ? '+' : ''}${b.diffPct.toFixed(1)}%)`).join('、');
     const macroContextStr = formatMacroPromptText(macroData);
     const prompt = `角色：首席風險經理與投資長。
 評估投資組合：總資產${formatCurrency(summary.totalValue)}, 總損益${formatCurrency(summary.totalPL)}, 類別配置：${allocationStr}。
-${macroContextStr}
+${macroContextStr},目前總經目標配置與籌碼差異：${targetGapStr}。
 
 請結合上述總體經濟環境（含殖利率ROC動量、利差陡峭化與薩姆規則狀態）與以下任務進行深度分析：
 【對投資組合進行壓力測試】
@@ -3806,12 +4148,12 @@ ${signalRules}
         }
       } catch (err) { 
         if (activeHistorySymbolRef.current === symbol) {
-		  addLog('error', 'AI', '${symbol} 分析失敗：${err.message}');
+		  addLog('error', 'AI', `${symbol} 分析失敗：${err.message}`);
           setAiSummary(String(err.message).includes('AbortError') || signal.aborted ? "已手動中斷 AI 分析。" : `分析暫時無法使用: ${err.message}`); 
         }
       } 
     } catch(err) { 
-	  addLog('error', 'AI', '${symbol} 分析失敗：${err.message}');
+	  addLog('error', 'AI', `${symbol} 分析失敗：${err.message}`);
       if (activeHistorySymbolRef.current === symbol) setAiSummary(`分析發生嚴重錯誤: ${err.message}`); 
     } finally { 
       if (activeHistorySymbolRef.current === symbol) { setIsAiSummarizing(false); setAiProgressMsg(''); }
@@ -3904,7 +4246,7 @@ ${signalRules}
     } catch (e) { setToast("❌ 自動分析中斷發生錯誤"); } finally { setIsAutoBatchRunning(false); setAutoBatchProgress(''); }
   };
   const fetchHistoricalData = async (symbol, tf) => {
-    if (!symbol || symbol.includes('TD') || symbol === '定存') return;
+    if (!symbol || isCashOrDeposit('', symbol)) return;
     if (activeHistorySymbolRef.current === symbol) { setHistoryLoading(true); setHistoryError(null); setIsAiSummarizing(false); }
     const t0 = performance.now();
     addLog('info', 'HISTORY', `開始抓取 ${symbol} (${tf}) 歷史 K 線...`);
@@ -4114,7 +4456,7 @@ ${signalRules}
       if (!csvText || (csvText && String(csvText).trim().toLowerCase().startsWith('<html'))) csvText = await smartFetch(fetchUrlWithBust, 'text', 8000);
       const processCSVResults = (results) => {
         if (results.data && results.data.length > 0) {
-          const validData = results.data.filter(row => row['標的'] && row['價格']);
+          const validData = results.data.filter(row => row['標的'] && (row['價格'] || (isCashOrDeposit(row['類別'], row['標的']) && row['金額'])));
           if (validData.length === 0) throw new Error('CSV 中找不到資料');
           setRawData(validData);
 		  addLog('ok', 'SHEET', `帳本載入完成：共 ${validData.length} 筆交易紀錄`);
@@ -4169,7 +4511,9 @@ ${signalRules}
       totalAssets: summary.totalValue, totalProfit: summary.totalPL, roi: summary.totalROI,
       holdings: aggregatedHoldings.map(h => ({
         symbol: h['標的'], name: h['名稱'], value: h.marketValue, roi: h.roi,
-        profile: STRATEGY_PROFILES[resolveStrategyProfile(h['標的'], h['名稱'], h['類別'], investmentSettings[h['標的']])].label
+        profile: h.isCashDeposit
+          ? '現金/高利率定存'
+          : STRATEGY_PROFILES[resolveStrategyProfile(h['標的'], h['名稱'], h['類別'], investmentSettings[h['標的']])].label
       }))
     };
     const macroContextStr = formatMacroPromptText(macroData);
@@ -4439,7 +4783,7 @@ ${signalRules}
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex items-center justify-between h-16">
           <div className="flex items-center">
             <div className="bg-blue-600 p-2 rounded-lg"><TrendingUp className="h-6 w-6 text-white" /></div>
-            <span className="ml-3 text-xl font-bold tracking-wider">Alpha 投資戰情室 <span className="text-xs font-mono text-blue-400 bg-blue-950/60 px-2 py-0.5 rounded border border-blue-500/30 ml-1">V58.3</span></span>
+            <span className="ml-3 text-xl font-bold tracking-wider">Alpha 投資戰情室 <span className="text-xs font-mono text-blue-400 bg-blue-950/60 px-2 py-0.5 rounded border border-blue-500/30 ml-1">V58.4</span></span>
             {usdRate !== 1 && <span className="ml-4 text-xs bg-slate-700 px-2 py-1 rounded text-slate-300 flex items-center"><Globe className="w-3 h-3 mr-1"/> USD/TWD: {usdRate.toFixed(2)}</span>}
           </div>
           <div className="flex space-x-4">{['overview', 'history', 'chat', 'holdings', 'config'].map(tab => (<button key={tab} onClick={() => setActiveTab(tab)} className={`px-3 py-2 rounded-md text-sm font-medium transition-colors ${activeTab === tab ? 'bg-slate-900 text-blue-400' : 'text-slate-300 hover:bg-slate-700'}`}>{tab === 'overview' ? '資產總覽' : tab === 'history' ? '歷史走勢' : tab === 'chat' ? 'AI 助理' : tab === 'holdings' ? '持股明細' : '設定'}</button>))}</div>
@@ -4463,14 +4807,24 @@ ${signalRules}
             {(() => {
               const y10Val = macroData?.us10Y?.value ?? (usBondYields['10Y'] ? Number(usBondYields['10Y']) : null);
               const advice = evaluateMacroAdvice(macroData, y10Val);
+              const allocationPlan = evaluateMacroTargetAllocation({
+                macroData,
+                advice,
+                yieldRocPaused,
+                holdings: aggregatedHoldings,
+                investmentSettings
+              });
               return (
-                <EconomicCycleDashboard
-                  macroData={macroData}
-                  advice={advice}
-                  macroLoading={macroLoading}
-                  onRefresh={() => fetchMacroData(true)}
-                  yieldRocPaused={yieldRocPaused}
-                />
+                <>
+                  <EconomicCycleDashboard
+                    macroData={macroData}
+                    advice={advice}
+                    macroLoading={macroLoading}
+                    onRefresh={() => fetchMacroData(true)}
+                    yieldRocPaused={yieldRocPaused}
+                  />
+                  <TargetAllocationPanel allocationPlan={allocationPlan} advice={advice} />
+                </>
               );
             })()}
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
@@ -4487,7 +4841,7 @@ ${signalRules}
                 <div className="h-80 w-full min-h-[320px]" style={{ height: 400 }}>
                   {(() => {
                     const activeBarData = sortedHoldings
-                      .filter(h => h['類別'] !== '定存')
+                      .filter(h => !isCashOrDeposit(h['類別'], h['標的']))
                       .map(item => ({ name: item['名稱'], value: item.marketValue }))
                       .sort((a, b) => b.value - a.value);
                     return activeBarData.length > 0 ? (
@@ -5145,22 +5499,28 @@ ${signalRules}
                         </div>
                         <div className="text-sm text-slate-400 mt-1">{String(row['名稱'])}</div>
                         {cloudRep && cloudRep.time && (<div className="mt-1.5 flex items-center text-[10px] text-blue-300 bg-blue-950/40 px-2 py-0.5 rounded border border-blue-500/30 w-fit"><Cloud className="w-3 h-3 mr-1 text-blue-400 shrink-0" /><span>雲端表單報告 ({cloudRep.time})</span></div>)}
-                        <div className="mt-3 bg-slate-700/50 p-2 rounded-lg space-y-2">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-xs text-slate-400">策略類型</span>
-                            <select value={profileId} onChange={(e) => handleSettingChange(row['標的'], 'profile', e.target.value)} className={`text-xs px-2 py-0.5 rounded border focus:outline-none cursor-pointer bg-slate-800 ${profileMeta.color} ${profileMeta.border}`} onClick={(e) => e.stopPropagation()}>
-                              <option value="MARKET_CORE">市值型核心</option>
-                              <option value="BOND_CORE">債券型核心</option>
-                              <option value="THEME_SATELLITE">主題型衛星</option>
-                            </select>
+                        {row.isCashDeposit ? (
+                          <div className="mt-3 bg-emerald-950/40 border border-emerald-500/30 p-2 rounded-lg text-xs text-emerald-200 flex items-center justify-between">
+                            <span>防禦資產（計入總資產與目標配置）</span>
+                            <span className="font-mono text-[10px] text-emerald-300">免稅費</span>
+                          </div>) : (
+                          <div className="mt-3 bg-slate-700/50 p-2 rounded-lg space-y-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs text-slate-400">策略類型</span>
+                              <select value={profileId} onChange={(e) => handleSettingChange(row['標的'], 'profile', e.target.value)} className={`text-xs px-2 py-0.5 rounded border focus:outline-none cursor-pointer bg-slate-800 ${profileMeta.color} ${profileMeta.border}`} onClick={(e) => e.stopPropagation()}>
+                                <option value="MARKET_CORE">市值型核心</option>
+                                <option value="BOND_CORE">債券型核心</option>
+                                <option value="THEME_SATELLITE">主題型衛星</option>
+                              </select>
+                            </div>
+                            <div className="flex items-center justify-between"><span className="text-xs text-slate-400 flex items-center"><Repeat className="w-3 h-3 mr-1" />定期定額</span><button onClick={(e) => { e.stopPropagation(); handleSettingChange(row['標的'], 'isDCA', !isDCA); }} className={`w-8 h-4 rounded-full transition-colors relative ${isDCA ? 'bg-green-500' : 'bg-slate-600'}`}><div className={`absolute top-0.5 left-0.5 w-3 h-3 bg-white rounded-full transition-transform ${isDCA ? 'translate-x-4' : 'translate-x-0'}`} /></button></div>
+                            <div className="flex items-center justify-between"><span className="text-xs text-slate-400 flex items-center"><Bot className="w-3 h-3 mr-1 text-purple-400" />自動分析</span><button onClick={(e) => { e.stopPropagation(); handleSettingChange(row['標的'], 'autoAnalyze', !autoAnalyze); }} className={`w-8 h-4 rounded-full transition-colors relative ${autoAnalyze ? 'bg-purple-500' : 'bg-slate-600'}`}><div className={`absolute top-0.5 left-0.5 w-3 h-3 bg-white rounded-full transition-transform ${autoAnalyze ? 'translate-x-4' : 'translate-x-0'}`} /></button></div>
+                            <div className="flex flex-col space-y-1 mt-1 border-t border-slate-600/50 pt-1">
+                              <div className="flex items-center justify-between"><span className="text-[10px] text-slate-400 flex items-center"><Crosshair className="w-3 h-3 mr-1 text-blue-400" />加碼 1</span><select value={addonLogic} onChange={(e) => handleSettingChange(row['標的'], 'addon', e.target.value)} className="text-[10px] px-2 py-0.5 rounded border border-slate-600 bg-slate-800 text-slate-300 focus:outline-none max-w-[100px]" onClick={(e) => e.stopPropagation()}><option value="NONE">無</option><option value="PYRAMID">跌幅金字塔</option><option value="TECHNICAL">技術指標</option><option value="YIELD_MACRO">殖利率/總經</option></select></div>
+                              <div className="flex items-center justify-between"><span className="text-[10px] text-slate-400 flex items-center"><PlusCircle className="w-3 h-3 mr-1 opacity-50" />加碼 2</span><select value={addon2Logic} onChange={(e) => handleSettingChange(row['標的'], 'addon2', e.target.value)} className="text-[10px] px-2 py-0.5 rounded border border-slate-600 bg-slate-800 text-slate-300 focus:outline-none max-w-[100px]" onClick={(e) => e.stopPropagation()}><option value="NONE">無 (None)</option><option value="PYRAMID">跌幅金字塔</option><option value="TECHNICAL">技術指標</option><option value="YIELD_MACRO">殖利率/總經</option></select></div>
+                            </div>
                           </div>
-                          <div className="flex items-center justify-between"><span className="text-xs text-slate-400 flex items-center"><Repeat className="w-3 h-3 mr-1" />定期定額</span><button onClick={(e) => { e.stopPropagation(); handleSettingChange(row['標的'], 'isDCA', !isDCA); }} className={`w-8 h-4 rounded-full transition-colors relative ${isDCA ? 'bg-green-500' : 'bg-slate-600'}`}><div className={`absolute top-0.5 left-0.5 w-3 h-3 bg-white rounded-full transition-transform ${isDCA ? 'translate-x-4' : 'translate-x-0'}`} /></button></div>
-                          {row['類別'] !== '定存' && (<div className="flex items-center justify-between"><span className="text-xs text-slate-400 flex items-center"><Bot className="w-3 h-3 mr-1 text-purple-400" />自動分析</span><button onClick={(e) => { e.stopPropagation(); handleSettingChange(row['標的'], 'autoAnalyze', !autoAnalyze); }} className={`w-8 h-4 rounded-full transition-colors relative ${autoAnalyze ? 'bg-purple-500' : 'bg-slate-600'}`}><div className={`absolute top-0.5 left-0.5 w-3 h-3 bg-white rounded-full transition-transform ${autoAnalyze ? 'translate-x-4' : 'translate-x-0'}`} /></button></div>)}
-                          <div className="flex flex-col space-y-1 mt-1 border-t border-slate-600/50 pt-1">
-                            <div className="flex items-center justify-between"><span className="text-[10px] text-slate-400 flex items-center"><Crosshair className="w-3 h-3 mr-1 text-blue-400" />加碼 1</span><select value={addonLogic} onChange={(e) => handleSettingChange(row['標的'], 'addon', e.target.value)} className="text-[10px] px-2 py-0.5 rounded border border-slate-600 bg-slate-800 text-slate-300 focus:outline-none max-w-[100px]" onClick={(e) => e.stopPropagation()}><option value="NONE">無</option><option value="PYRAMID">跌幅金字塔</option><option value="TECHNICAL">技術指標</option><option value="YIELD_MACRO">殖利率/總經</option></select></div>
-                            <div className="flex items-center justify-between"><span className="text-[10px] text-slate-400 flex items-center"><PlusCircle className="w-3 h-3 mr-1 opacity-50" />加碼 2</span><select value={addon2Logic} onChange={(e) => handleSettingChange(row['標的'], 'addon2', e.target.value)} className="text-[10px] px-2 py-0.5 rounded border border-slate-600 bg-slate-800 text-slate-300 focus:outline-none max-w-[100px]" onClick={(e) => e.stopPropagation()}><option value="NONE">無 (None)</option><option value="PYRAMID">跌幅金字塔</option><option value="TECHNICAL">技術指標</option><option value="YIELD_MACRO">殖利率/總經</option></select></div>
-                          </div>
-                        </div>
+                        )}
                       </div>
                       <div className="flex flex-col items-end"><span className={`text-lg font-bold ${(row.roi || 0) >= 0 ? 'text-red-500' : 'text-green-500'}`}>{formatPercent(row.roi)}</span><span className={`text-xs ${(row.profitLoss || 0) >= 0 ? 'text-red-400' : 'text-green-400'}`}>{(row.profitLoss || 0) > 0 ? '+' : ''}{formatCurrency(row.profitLoss)}</span></div>
                     </div>
@@ -5173,7 +5533,7 @@ ${signalRules}
                       {(isBond || isBondETF) && (<div className="col-span-2 flex justify-between bg-slate-700/30 p-2 rounded -mt-2"><span className="text-slate-400 text-xs">參考殖利率</span><span className="text-slate-200 text-xs font-medium">{yieldVal !== null ? `${yieldVal.toFixed(2)}% ${etfData?.yieldSource ? `(${etfData.yieldSource})` : ''}` : '查無資料'}</span></div>)}
                     </div>
                     <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-700/50">
-                      {row['類別'] !== '定存' ? (
+                      {!row.isCashDeposit ? (
                         <button
                           onClick={(e) => {
                             e.stopPropagation();
@@ -5229,7 +5589,7 @@ ${signalRules}
                               {signal === 'SELL_ALL' && <div className="w-2.5 h-2.5 rounded-full bg-rose-500 animate-ping mr-2" title="AI建議: 全數出清" />}
                               {signal === 'REDUCE' && <div className="w-2 h-2 rounded-full bg-red-500 animate-pulse mr-2" title="AI建議: 減碼" />}
                               {signal === 'HOLD' && <div className="w-2 h-2 rounded-full bg-yellow-500 animate-pulse mr-2" title="AI建議: 觀望" />}
-                              {String(row['標的'])}{row.isRealData ? <Wifi className="w-3 h-3 ml-1 text-green-500" /> : row['類別'] !== '定存' && <WifiOff className="w-3 h-3 ml-1 text-slate-600" />}
+                              {String(row['標的'])}{row.isRealData ? <Wifi className="w-3 h-3 ml-1 text-green-500" /> : !row.isCashDeposit && <WifiOff className="w-3 h-3 ml-1 text-slate-600" />}
                               {rsState?.pendingBuy && <span className="ml-1.5 text-[9px] px-1.5 py-0.5 rounded bg-blue-900/70 border border-blue-400/50 text-blue-200">待買中</span>}
                             </div>
                             <div className="text-xs text-slate-500">最近交易: {String(row['日期'])}</div>
@@ -5239,19 +5599,25 @@ ${signalRules}
                           <td className="px-6 py-4 whitespace-nowrap text-left">{ (isETF || isBondETF) ? ( etfData?.nav ? ( <div className="flex flex-col"><span className="text-sm text-slate-300 font-medium">{formatPrice(etfData.nav)} <span className="text-[10px] text-slate-500">{etfData.navSource ? `(${etfData.navSource})` : ''}</span></span>{premDisc !== null && (<span className={`text-[10px] mt-0.5 ${premDisc > 0 ? 'text-red-400' : 'text-green-400'}`}>{premDisc > 0 ? '溢價' : '折價'} {Math.abs(premDisc * 100).toFixed(2)}%</span>)}</div>) : <span className="text-xs text-slate-500">查無資料</span> ) : <span className="text-slate-600">-</span> }</td>
                           <td className="px-6 py-4 whitespace-nowrap text-left">{ (isBond || isBondETF) ? ( yieldVal !== null ? ( <span className="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-purple-900/30 text-purple-300 border border-purple-500/30" title={etfData.yieldSource}>{yieldVal.toFixed(2)}% <span className="ml-1 text-[8px] opacity-70">{etfData.yieldSource ? `(${etfData.yieldSource})` : ''}</span></span> ) : <span className="text-xs text-slate-500">查無資料</span> ) : <span className="text-slate-600">-</span> }</td>
                           <td className="px-6 py-4 whitespace-nowrap text-left">
-                            <div className="flex flex-col space-y-1">
-                              <div className="flex items-center space-x-1.5">
-                                <select value={profileId} onChange={(e) => handleSettingChange(row['標的'], 'profile', e.target.value)} className={`text-[10px] px-2 py-0.5 rounded border focus:outline-none cursor-pointer bg-slate-800 ${profileMeta.color} ${profileMeta.border}`} onClick={(e) => e.stopPropagation()}>
-                                  <option value="MARKET_CORE">市值型核心</option>
-                                  <option value="BOND_CORE">債券型核心</option>
-                                  <option value="THEME_SATELLITE">主題型衛星</option>
-                                </select>
-                                <button onClick={(e) => { e.stopPropagation(); handleSettingChange(row['標的'], 'isDCA', !isDCA); }} className={`px-2 py-0.5 rounded text-[10px] border transition-colors ${isDCA ? 'bg-green-900/50 border-green-500 text-green-400' : 'bg-slate-800 border-slate-600 text-slate-500'}`}>{isDCA ? 'DCA:ON' : 'DCA:OFF'}</button>
-                                {row['類別'] !== '定存' && (<button onClick={(e) => { e.stopPropagation(); handleSettingChange(row['標的'], 'autoAnalyze', !autoAnalyze); }} className={`px-2 py-0.5 rounded text-[10px] border transition-colors flex items-center ${autoAnalyze ? 'bg-purple-900/50 border-purple-500 text-purple-300' : 'bg-slate-800 border-slate-600 text-slate-500'}`}><Bot className="w-2.5 h-2.5 mr-1" />{autoAnalyze ? '自動:ON' : '自動:OFF'}</button>)}
+                            {row.isCashDeposit ? (
+                              <span className="inline-flex items-center px-2.5 py-1 rounded text-[11px] font-medium bg-emerald-950/60 border border-emerald-500/40 text-emerald-300">
+                                現金／高利率定存（防禦水位）
+                              </span>
+                            ) : (
+                              <div className="flex flex-col space-y-1">
+                                <div className="flex items-center space-x-1.5">
+                                  <select value={profileId} onChange={(e) => handleSettingChange(row['標的'], 'profile', e.target.value)} className={`text-[10px] px-2 py-0.5 rounded border focus:outline-none cursor-pointer bg-slate-800 ${profileMeta.color} ${profileMeta.border}`} onClick={(e) => e.stopPropagation()}>
+                                    <option value="MARKET_CORE">市值型核心</option>
+                                    <option value="BOND_CORE">債券型核心</option>
+                                    <option value="THEME_SATELLITE">主題型衛星</option>
+                                  </select>
+                                  <button onClick={(e) => { e.stopPropagation(); handleSettingChange(row['標的'], 'isDCA', !isDCA); }} className={`px-2 py-0.5 rounded text-[10px] border transition-colors ${isDCA ? 'bg-green-900/50 border-green-500 text-green-400' : 'bg-slate-800 border-slate-600 text-slate-500'}`}>{isDCA ? 'DCA:ON' : 'DCA:OFF'}</button>
+                                  <button onClick={(e) => { e.stopPropagation(); handleSettingChange(row['標的'], 'autoAnalyze', !autoAnalyze); }} className={`px-2 py-0.5 rounded text-[10px] border transition-colors flex items-center ${autoAnalyze ? 'bg-purple-900/50 border-purple-500 text-purple-300' : 'bg-slate-800 border-slate-600 text-slate-500'}`}><Bot className="w-2.5 h-2.5 mr-1" />{autoAnalyze ? '自動:ON' : '自動:OFF'}</button>
+                                </div>
+                                <div className="flex items-center space-x-1 pt-1 border-t border-slate-700/50"><span className="text-[10px] text-slate-500 w-8">加碼1:</span><select value={addonLogic} onChange={(e) => handleSettingChange(row['標的'], 'addon', e.target.value)} className="text-[10px] px-1 py-0.5 rounded border border-slate-600 bg-slate-800 text-slate-300 flex-1" onClick={(e) => e.stopPropagation()}><option value="NONE">無</option><option value="PYRAMID">跌幅金字塔</option><option value="TECHNICAL">技術指標</option><option value="YIELD_MACRO">殖利率/總經</option></select></div>
+                                <div className="flex items-center space-x-1"><span className="text-[10px] text-slate-500 w-8">加碼2:</span><select value={addon2Logic} onChange={(e) => handleSettingChange(row['標的'], 'addon2', e.target.value)} className="text-[10px] px-2 py-0.5 rounded border border-slate-600 bg-slate-800 text-slate-300 flex-1" onClick={(e) => e.stopPropagation()}><option value="NONE">無 (None)</option><option value="PYRAMID">跌幅金字塔</option><option value="TECHNICAL">技術指標</option><option value="YIELD_MACRO">殖利率/總經</option></select></div>
                               </div>
-                              <div className="flex items-center space-x-1 pt-1 border-t border-slate-700/50"><span className="text-[10px] text-slate-500 w-8">加碼1:</span><select value={addonLogic} onChange={(e) => handleSettingChange(row['標的'], 'addon', e.target.value)} className="text-[10px] px-1 py-0.5 rounded border border-slate-600 bg-slate-800 text-slate-300 flex-1" onClick={(e) => e.stopPropagation()}><option value="NONE">無</option><option value="PYRAMID">跌幅金字塔</option><option value="TECHNICAL">技術指標</option><option value="YIELD_MACRO">殖利率/總經</option></select></div>
-                              <div className="flex items-center space-x-1"><span className="text-[10px] text-slate-500 w-8">加碼2:</span><select value={addon2Logic} onChange={(e) => handleSettingChange(row['標的'], 'addon2', e.target.value)} className="text-[10px] px-2 py-0.5 rounded border border-slate-600 bg-slate-800 text-slate-300 flex-1" onClick={(e) => e.stopPropagation()}><option value="NONE">無 (None)</option><option value="PYRAMID">跌幅金字塔</option><option value="TECHNICAL">技術指標</option><option value="YIELD_MACRO">殖利率/總經</option></select></div>
-                            </div>
+                            )}
                           </td>
                           <td className="px-6 py-4 whitespace-nowrap text-right text-sm text-slate-300">{formatPrice(row.buyPriceRaw || row.buyPrice)}</td>
                           <td className="px-6 py-4 whitespace-nowrap text-right text-sm font-bold text-yellow-400">{formatPrice(row.currentPriceRaw || row.currentPrice)}<div className="text-[10px] text-slate-500 font-normal mt-0.5">{row.priceSource ? `[${row.priceSource}] ` : ''}{String(row.priceDate || '')}</div></td>
@@ -5265,7 +5631,7 @@ ${signalRules}
                           </td>
 						  <td className={`px-6 py-4 whitespace-nowrap text-right text-sm font-bold ${(row.roi || 0) >= 0 ? 'text-red-500' : 'text-green-500'}`}>{formatPercent(row.roi)}</td>
                           <td className="px-4 py-4 whitespace-nowrap text-right">
-                            {row['類別'] !== '定存' ? (
+                            {!row.isCashDeposit ? (
                               <button
                                 onClick={(e) => {
                                   e.stopPropagation();
