@@ -15,7 +15,18 @@ import {
 } from 'lucide-react';
 
 /**
- * Alpha 投資戰情室 - 雲端自動 AI 分析引擎 (V58.5 帳本閉環與波段狀態機完整版)
+ * Alpha 投資戰情室 - 雲端自動 AI 分析引擎 (V58.6 帳本閉環與波段狀態機完整版)
+ * [V58.6 核心升級]
+ * 1. VIX 連續低於 20 天數精算 (below20Streak)：
+ *    - fetchYahooMacroForGas('^VIX', 'vix') 利用現有近 1 個月日線序列計算末尾連續收盤 < 20 之交易日天數（零額外 API 成本）。
+ * 2. 戰術微調雙遲滯狀態機持久化 (evaluateMacroTiltHysteresisForGas)：
+ *    - 恐慌高波動微調 (VIX_TILT_ACTIVE)：VIX > 25 觸發；須回落至 VIX < 20 且連續站穩 3 個交易日才解除。
+ *    - 高利率熊陡微調 (BEAR_STEEP_TILT_ACTIVE)：10Y ROC 暫緩中，或熊陡且 10Y >= 4.5% 觸發；須 ROC 解鎖且 (10Y < 4.3% 或轉為牛陡) 才解除，防止高檔橫盤洗盤。
+ *    - 狀態同步寫入 PropertiesService 與 AI_總經數據分頁，並隨 GET_MACRO 回傳前端，確保桌機／手機完全一致。
+ * 3. 牛陡加碼債券 10Y >= 4.0% 殖利率地板：
+ *    - evaluateMacroStrategyFiltersForGas 中，債券型核心 (BOND_CORE) 於降息牛陡情境改為須 10Y >= 4.0% 才給予 1.25x 加碼權重；跌破 4.0% 維持 1.0x，消除與 V58.5 低利率 (<3.5%) 輪動減碼之間的策略衝突。
+ * 4. 景氣築底 (DEPRESSION) 策略提示平滑對齊：
+ *    - 對齊前端 40/10/30/20 深蹲承接架構，以右側確認分批進場承接核心並搭配長債鎖高息。
  * [V58.5 核心升級 - 債券型核心 (BOND_CORE) 方案 B]
  * 1. 依存續期間自動分級 (isLongTermBondForGas)：
  *    - 長天期債 (20Y/25Y/30Y/TLT 等)：波段曾賺 >= +18% 啟動鎖利；第一道回撤 -6% 減碼 35% (REDUCE)、第二道回撤 -10% 減碼剩餘 50% (REDUCE)。
@@ -799,8 +810,16 @@ const getAdjustedSizingForProfile = (profileId, macroData, prevYieldRocPaused = 
   let sizingReason = '標準權重 (1.0x)';
   if (regime.spreadRegime === 'BULL_STEEPENER') {
     if (!profileMeta.isEquity) {
-      sizingWeight = 1.25;
-      sizingReason = '牛陡情境債券直接加權 (1.25x)';
+      if (regime.y10Val !== null && regime.y10Val >= 4.0) {
+        sizingWeight = 1.25;
+        sizingReason = '牛陡且10Y>=4.0%債券高息甜蜜區直接加權 (1.25x)';
+      } else if (regime.y10Val !== null && regime.y10Val < 4.0) {
+        sizingWeight = 1.0;
+        sizingReason = '牛陡但10Y<4.0%債息空間收斂，維持標準權重 (1.0x)';
+      } else {
+        sizingWeight = 1.0;
+        sizingReason = '牛陡但缺少10Y殖利率確認，維持標準權重 (1.0x)';
+      }
     } else if (regime.equityBullSteepAllowed) {
       sizingWeight = 1.25;
       const passedBy = [
@@ -1326,18 +1345,77 @@ const EconomicCycleDashboard = ({ macroData, advice, macroLoading, onRefresh, yi
   );
 };
 
-// V58.4：依總經景氣定位與總經濾網計算 4 大資產目標比例與實際籌碼差異
+// V58.6：戰術微調雙遲滯狀態機（VIX > 25 觸發 / < 20 連 3 日解除；熊陡 >= 4.5% 或 ROC 暫緩觸發 / ROC 正常且 (< 4.3% 或牛陡) 解除）
+const evaluateMacroTiltHysteresis = (macroData, regime, prevVixTiltActive = false, prevBearSteepTiltActive = false) => {
+  const vixVal = macroData?.vix?.value != null ? Number(macroData.vix.value) : null;
+  const vixBelow20Streak = macroData?.vix?.below20Streak != null ? Number(macroData.vix.below20Streak) : 0;
+
+  let vixTiltActive = Boolean(prevVixTiltActive);
+  let vixTiltReason = '';
+  if (vixVal !== null) {
+    if (vixVal > 25) {
+      vixTiltActive = true;
+      vixTiltReason = `VIX(${vixVal.toFixed(1)})>25高波動`;
+    } else if (prevVixTiltActive) {
+      if (vixVal < 20 && vixBelow20Streak >= 3) {
+        vixTiltActive = false;
+      } else {
+        vixTiltActive = true;
+        vixTiltReason = vixVal < 20
+          ? `VIX緩衝確認中(<20連${vixBelow20Streak}/3日)`
+          : `VIX(${vixVal.toFixed(1)})高波動緩衝(待<20連3日解鎖)`;
+      }
+    }
+  } else if (vixTiltActive) {
+    vixTiltReason = 'VIX高波動鎖定中';
+  }
+
+  let bearSteepTiltActive = Boolean(prevBearSteepTiltActive);
+  let bearSteepTiltReason = '';
+  const triggerBearSteep = Boolean(
+    regime?.isYieldRocPaused || (regime?.spreadRegime === 'BEAR_STEEPENER' && regime?.y10Val !== null && regime.y10Val >= 4.5)
+  );
+  const releaseBearSteep = Boolean(
+    !regime?.isYieldRocPaused && ((regime?.y10Val !== null && regime.y10Val < 4.3) || regime?.spreadRegime === 'BULL_STEEPENER')
+  );
+
+  if (triggerBearSteep) {
+    bearSteepTiltActive = true;
+    bearSteepTiltReason = regime?.isYieldRocPaused ? '10Y ROC急升鎖定' : `高利率熊陡(10Y=${regime.y10Val.toFixed(2)}%)`;
+  } else if (prevBearSteepTiltActive) {
+    if (releaseBearSteep) {
+      bearSteepTiltActive = false;
+    } else {
+      bearSteepTiltActive = true;
+      bearSteepTiltReason = `高利率緩衝(10Y=${regime?.y10Val != null ? regime.y10Val.toFixed(2) + '%' : '--'}，待<4.3%或牛陡解鎖)`;
+    }
+  }
+
+  return {
+    vixVal,
+    vixBelow20Streak,
+    vixTiltActive,
+    vixTiltReason,
+    bearSteepTiltActive,
+    bearSteepTiltReason
+  };
+};
+
+// V58.6：依總經景氣定位與雙遲滯總經濾網計算 4 大資產目標比例與實際籌碼差異
 const evaluateMacroTargetAllocation = ({
   macroData,
   advice,
   yieldRocPaused = false,
+  vixTiltActive: prevVixTiltActive = false,
+  bearSteepTiltActive: prevBearSteepTiltActive = false,
   holdings = [],
   investmentSettings = {}
 }) => {
-  const volFilter = getVolatilityFilter(macroData);
   const regime = evaluateMacroRegimeFilters(macroData, yieldRocPaused);
+  const tiltState = evaluateMacroTiltHysteresis(macroData, regime, prevVixTiltActive, prevBearSteepTiltActive);
   const phase = advice?.cyclePhase || 'EXPANSION';
   const tone = advice?.positionTone || 'yellow';
+  const isDefensivePhase = phase === 'RECESSION' || phase === 'DEPRESSION' || (phase === 'EXPANSION' && tone === 'red');
 
   let base = { MARKET_CORE: 40, THEME_SATELLITE: 15, BOND_CORE: 25, CASH_DEPOSIT: 20 };
   let baseReason = '溫和擴張（股債均衡）';
@@ -1346,11 +1424,11 @@ const evaluateMacroTargetAllocation = ({
     base = { MARKET_CORE: 50, THEME_SATELLITE: 25, BOND_CORE: 15, CASH_DEPOSIT: 10 };
     baseReason = '寬鬆復甦（積極偏多、拉高核心與衛星持股）';
   } else if (phase === 'DEPRESSION') {
-    base = { MARKET_CORE: 25, THEME_SATELLITE: 5, BOND_CORE: 35, CASH_DEPOSIT: 35 };
-    baseReason = '景氣築底（現金為王＋佈局長債鎖高息）';
+    base = { MARKET_CORE: 40, THEME_SATELLITE: 10, BOND_CORE: 30, CASH_DEPOSIT: 20 };
+    baseReason = '景氣築底（深蹲承接核心＋鎖定長債高息，搭配右側確認分批消化現金）';
   } else if (phase === 'RECESSION') {
     base = { MARKET_CORE: 25, THEME_SATELLITE: 5, BOND_CORE: 40, CASH_DEPOSIT: 30 };
-    baseReason = '衰退警戒（高度防禦、大幅降衛星並重倉債券與現金）';
+    baseReason = '衰退警戒（高度防禦、核心停買不殺低並重倉債券與現金）';
   } else if (tone === 'red') {
     base = { MARKET_CORE: 35, THEME_SATELLITE: 10, BOND_CORE: 25, CASH_DEPOSIT: 30 };
     baseReason = '高通膨／高利率修正警戒（收斂衛星、拉高現金／高利定存防禦）';
@@ -1361,31 +1439,36 @@ const evaluateMacroTargetAllocation = ({
 
   const targets = { ...base };
   const tilts = [];
+  const infoNotes = [];
 
-  // 戰術微調 1：高波動 (VIX > 25) 減碼衛星轉進現金/高利定存
-  if (volFilter.isHighVol) {
+  // 戰術微調 1（含遲滯緩衝）：VIX > 25 觸發、須 < 20 連續 3 交易日才解除
+  if (tiltState.vixTiltActive) {
     const delta = Math.min(5, Math.max(0, targets.THEME_SATELLITE - 5));
     if (delta > 0) {
       targets.THEME_SATELLITE -= delta;
       targets.CASH_DEPOSIT += delta;
-      tilts.push(`VIX>${25}高波動：衛星 -${delta}% → 現金/高利定存 +${delta}%`);
+      tilts.push(`${tiltState.vixTiltReason}：衛星 -${delta}% → 現金/高利定存 +${delta}%`);
     }
   }
 
-  // 戰術微調 2：10Y 殖利率急升 (ROC暫緩) 或高利率熊陡 -> 減債轉高利定存；降息牛陡 -> 現金轉債券
-  if (regime.isYieldRocPaused || (regime.spreadRegime === 'BEAR_STEEPENER' && regime.y10Val !== null && regime.y10Val >= 4.5)) {
+  // 戰術微調 2（含遲滯緩衝 ＋ 牛陡 10Y >= 4.0% 地板）
+  if (tiltState.bearSteepTiltActive) {
     const delta = Math.min(5, Math.max(0, targets.BOND_CORE - 10));
     if (delta > 0) {
       targets.BOND_CORE -= delta;
       targets.CASH_DEPOSIT += delta;
-      tilts.push(`高利率/ROC急升：債券 -${delta}% → 現金/高利定存 +${delta}%`);
+      tilts.push(`${tiltState.bearSteepTiltReason}：債券 -${delta}% → 現金/高利定存 +${delta}%`);
     }
   } else if (regime.spreadRegime === 'BULL_STEEPENER' && !regime.isYieldRocPaused) {
-    const delta = Math.min(5, Math.max(0, targets.CASH_DEPOSIT - 10));
-    if (delta > 0) {
-      targets.CASH_DEPOSIT -= delta;
-      targets.BOND_CORE += delta;
-      tilts.push(`降息牛陡情境：現金 -${delta}% → 債券核心 +${delta}%`);
+    if (regime.y10Val !== null && regime.y10Val >= 4.0) {
+      const delta = Math.min(5, Math.max(0, targets.CASH_DEPOSIT - 10));
+      if (delta > 0) {
+        targets.CASH_DEPOSIT -= delta;
+        targets.BOND_CORE += delta;
+        tilts.push(`降息牛陡且10Y(${regime.y10Val.toFixed(2)}%)≥4.0%：現金 -${delta}% → 債券核心 +${delta}%`);
+      }
+    } else if (regime.y10Val !== null && regime.y10Val < 4.0) {
+      infoNotes.push(`牛陡但 10Y(${regime.y10Val.toFixed(2)}%)<4.0%：債息空間收斂，不追高加碼債券`);
     }
   }
 
@@ -1428,6 +1511,8 @@ const evaluateMacroTargetAllocation = ({
     let status = 'BALANCED';
     if (diffPct >= 3) status = 'OVERWEIGHT';
     else if (diffPct <= -3) status = 'UNDERWEIGHT';
+    // V58.6：防禦期核心股票超配時採「停買稀釋、不主動殺低賣出」
+    const isCorePassiveDilution = m.id === 'MARKET_CORE' && isDefensivePhase && status === 'OVERWEIGHT';
     return {
       ...m,
       count: itemCounts[m.id],
@@ -1437,17 +1522,18 @@ const evaluateMacroTargetAllocation = ({
       targetValue,
       diffPct,
       adjustAmount,
-      status
+      status,
+      isCorePassiveDilution
     };
   });
 
-  return { baseReason, tilts, totalValue, buckets };
+  return { baseReason, tilts, infoNotes, isDefensivePhase, tiltState, totalValue, buckets };
 };
 
-// V58.4：首頁總經動態目標配置 vs. 目前籌碼差異面板
+// V58.6：首頁總經動態目標配置 vs. 目前籌碼差異面板（支援核心防禦期停買稀釋與雙遲滯提示）
 const TargetAllocationPanel = ({ allocationPlan, advice }) => {
   if (!allocationPlan) return null;
-  const { baseReason, tilts, totalValue, buckets } = allocationPlan;
+  const { baseReason, tilts, infoNotes = [], totalValue, buckets } = allocationPlan;
 
   return (
     <div className="bg-gradient-to-br from-slate-800/95 via-slate-850 to-slate-900 p-4 sm:p-6 rounded-2xl border border-slate-700/80 shadow-xl space-y-4">
@@ -1463,14 +1549,19 @@ const TargetAllocationPanel = ({ allocationPlan, advice }) => {
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
           {tilts.length > 0 ? tilts.map((t, i) => (
-            <span key={i} className="text-[11px] px-2.5 py-1 rounded-full bg-amber-950/70 border border-amber-500/40 text-amber-200 font-medium">
+            <span key={`tilt-${i}`} className="text-[11px] px-2.5 py-1 rounded-full bg-amber-950/70 border border-amber-500/40 text-amber-200 font-medium">
               ⚡ {t}
             </span>
-          )) : (
+          )) : infoNotes.length === 0 && (
             <span className="text-[11px] px-2.5 py-1 rounded-full bg-slate-900 border border-slate-600 text-slate-300">
               依景氣循環標準權重（±3% 內視為均衡）
             </span>
           )}
+          {infoNotes.map((n, i) => (
+            <span key={`note-${i}`} className="text-[11px] px-2.5 py-1 rounded-full bg-cyan-950/70 border border-cyan-500/40 text-cyan-200 font-medium">
+              ℹ️ {n}
+            </span>
+          ))}
         </div>
       </div>
 
@@ -1519,12 +1610,21 @@ const TargetAllocationPanel = ({ allocationPlan, advice }) => {
         {buckets.map(b => {
           const isOver = b.status === 'OVERWEIGHT';
           const isUnder = b.status === 'UNDERWEIGHT';
-          const badgeClass = isOver
-            ? 'bg-rose-950/80 text-rose-300 border-rose-500/50'
-            : isUnder
-              ? 'bg-amber-950/80 text-amber-300 border-amber-500/50'
-              : 'bg-emerald-950/80 text-emerald-300 border-emerald-500/50';
-          const badgeText = isOver ? '超配・可調節' : isUnder ? '低配・待補齊' : '配置均衡';
+          const isPassiveDilute = b.isCorePassiveDilution;
+          const badgeClass = isPassiveDilute
+            ? 'bg-amber-950/80 text-amber-200 border-amber-500/50'
+            : isOver
+              ? 'bg-rose-950/80 text-rose-300 border-rose-500/50'
+              : isUnder
+                ? 'bg-amber-950/80 text-amber-300 border-amber-500/50'
+                : 'bg-emerald-950/80 text-emerald-300 border-emerald-500/50';
+          const badgeText = isPassiveDilute
+            ? '超配・停買稀釋'
+            : isOver
+              ? '超配・可調節'
+              : isUnder
+                ? '低配・待補齊'
+                : '配置均衡';
           return (
             <div key={b.id} className={`bg-slate-900/75 rounded-xl p-3.5 border ${b.borderClass} flex flex-col justify-between gap-2.5`}>
               <div className="flex items-start justify-between gap-2">
@@ -1543,7 +1643,7 @@ const TargetAllocationPanel = ({ allocationPlan, advice }) => {
                     <span className="text-xl font-extrabold text-white">{b.actualPct.toFixed(1)}%</span>
                     <span className="text-[11px] text-slate-400 ml-1">/ 目標 {b.targetPct}%</span>
                   </div>
-                  <span className={`text-xs font-bold ${isOver ? 'text-rose-400' : isUnder ? 'text-amber-300' : 'text-emerald-400'}`}>
+                  <span className={`text-xs font-bold ${isPassiveDilute ? 'text-amber-300' : isOver ? 'text-rose-400' : isUnder ? 'text-amber-300' : 'text-emerald-400'}`}>
                     {b.diffPct >= 0 ? '+' : ''}{b.diffPct.toFixed(1)}%
                   </span>
                 </div>
@@ -1571,16 +1671,23 @@ const TargetAllocationPanel = ({ allocationPlan, advice }) => {
                   <span className="text-slate-400">目標市值</span>
                   <span className="font-mono text-slate-300">{formatCurrency(b.targetValue)}</span>
                 </div>
-                <div className="flex justify-between items-center pt-1 border-t border-slate-800">
-                  <span className="text-slate-400">籌碼調整建議</span>
-                  <span className={`font-mono font-bold ${isOver ? 'text-rose-300' : isUnder ? 'text-cyan-300' : 'text-emerald-300'}`}>
-                    {b.status === 'BALANCED'
-                      ? '維持現狀'
-                      : b.adjustAmount > 0
-                        ? `增持 +${formatCurrency(b.adjustAmount)}`
-                        : `減碼 -${formatCurrency(Math.abs(b.adjustAmount))}`}
+                <div className="flex justify-between items-center pt-1 border-t border-slate-800 gap-2">
+                  <span className="text-slate-400 shrink-0">籌碼調整建議</span>
+                  <span className={`font-mono font-bold text-right ${isPassiveDilute ? 'text-amber-300' : isOver ? 'text-rose-300' : isUnder ? 'text-cyan-300' : 'text-emerald-300'}`}>
+                    {isPassiveDilute
+                      ? '暫緩買進（不殺低）'
+                      : b.status === 'BALANCED'
+                        ? '維持現狀'
+                        : b.adjustAmount > 0
+                          ? `增持 +${formatCurrency(b.adjustAmount)}`
+                          : `減碼 -${formatCurrency(Math.abs(b.adjustAmount))}`}
                   </span>
                 </div>
+                {isPassiveDilute && (
+                  <div className="text-[10px] text-amber-200/85 bg-amber-950/30 border border-amber-500/25 rounded px-2 py-1 mt-1 leading-snug">
+                    🛡️ 防禦期不賣核心底倉，後續新資金／配息優先補齊債券或現金自然稀釋。
+                  </div>
+                )}
               </div>
             </div>
           );
@@ -1700,18 +1807,18 @@ const evaluateMacroAdvice = (m, fallback10Y) => {
   let positionTone = 'yellow';
   let strategyTip = '股債平衡 ｜ 核心紀律定期定額 ｜ 衛星逢低分批加碼';
 
-  if (unrate != null && unrate >= 5.0 && (spread != null && spread < 0 || (vix != null && vix >= 28))) {
+   if (unrate != null && unrate >= 5.0 && (spread != null && spread < 0 || (vix != null && vix >= 28))) {
     cyclePhase = 'DEPRESSION';
     cycleAngle = 225;
     positionLabel = '景氣築底．深蹲佈局';
     positionTone = 'purple';
-    strategyTip = '現金為王 ｜ 佈局長債鎖定高息 ｜ 等待極端超跌分批承接';
+    strategyTip = '深蹲承接核心 ｜ 佈局長債鎖定高息 ｜ 依右側確認分批消化現金';
   } else if ((spread != null && spread < 0 && unrate != null && unrate >= 4.5) || redCount >= 4) {
     cyclePhase = 'RECESSION';
     cycleAngle = 132;
     positionLabel = '景氣放緩．衰退警戒';
     positionTone = 'red';
-    strategyTip = '高度防禦 ｜ 降低衛星高波動持股 ｜ 拉高長債與現金比重';
+    strategyTip = '高度防禦 ｜ 核心停買不殺低 ｜ 降低衛星並拉高長債與現金比重';
   } else if (redCount >= 2 || inflationLevel === 'red' || bondLevel === 'red') {
     cyclePhase = 'EXPANSION';
     cycleAngle = 66;
@@ -2281,6 +2388,8 @@ const App = () => {
 
   const [rightSideStates, setRightSideStates] = useState({});
   const [yieldRocPaused, setYieldRocPaused] = useState(false);
+  const [vixTiltActive, setVixTiltActive] = useState(false);
+  const [bearSteepTiltActive, setBearSteepTiltActive] = useState(false);
   const [trailingExecStates, setTrailingExecStates] = useState({});
   const [watchlist, setWatchlist] = useState([]);
   const watchlistRef = useRef([]);
@@ -2344,6 +2453,16 @@ const App = () => {
     try { localStorage.setItem('alpha_yield_roc_paused', String(paused)); } catch (e) {}
   }, []);
   
+  const persistVixTiltState = useCallback((active) => {
+    setVixTiltActive(active);
+    try { localStorage.setItem('alpha_vix_tilt_active', String(active)); } catch (e) {}
+  }, []);
+
+  const persistBearSteepTiltState = useCallback((active) => {
+    setBearSteepTiltActive(active);
+    try { localStorage.setItem('alpha_bear_steep_tilt_active', String(active)); } catch (e) {}
+  }, []);
+  
   const syncTrailingExecToSheet = useCallback(async (symbol, tier, executed, waveStartDate = '') => {
     if (!gasWebAppUrl || !gasWebAppUrl.trim()) return;
     try {
@@ -2379,14 +2498,22 @@ const App = () => {
     );
   }, [syncTrailingExecToSheet]);
   
-  useEffect(() => {
+    useEffect(() => {
+    if (!macroData) return;
+    const evalRes = evaluateMacroRegimeFilters(macroData, yieldRocPaused);
     if (macroData?.us10Y?.roc5dBps !== undefined && macroData?.us10Y?.roc5dBps !== null) {
-      const evalRes = evaluateMacroRegimeFilters(macroData, yieldRocPaused);
       if (evalRes.isYieldRocPaused !== yieldRocPaused) {
         persistYieldRocState(evalRes.isYieldRocPaused);
       }
     }
-  }, [macroData, yieldRocPaused, persistYieldRocState]);
+    const tiltEval = evaluateMacroTiltHysteresis(macroData, evalRes, vixTiltActive, bearSteepTiltActive);
+    if (macroData?.vix?.value != null && tiltEval.vixTiltActive !== vixTiltActive) {
+      persistVixTiltState(tiltEval.vixTiltActive);
+    }
+    if (macroData?.us10Y?.value != null && tiltEval.bearSteepTiltActive !== bearSteepTiltActive) {
+      persistBearSteepTiltState(tiltEval.bearSteepTiltActive);
+    }
+  }, [macroData, yieldRocPaused, vixTiltActive, bearSteepTiltActive, persistYieldRocState, persistVixTiltState, persistBearSteepTiltState]);
 
   const addLog = useCallback((level = 'info', tag = 'SYSTEM', msg = '') => {
     const timeStr = new Intl.DateTimeFormat('zh-TW', {
@@ -2416,7 +2543,7 @@ const App = () => {
     console.log = (...args) => handleLog('info', originalLog, ...args);
     console.warn = (...args) => handleLog('warn', originalWarn, ...args);
     console.error = (...args) => handleLog('error', originalError, ...args);
-    addLog('ok', 'INIT', 'Alpha 投資戰情室 V58.5 系統日誌已啟動');
+    addLog('ok', 'INIT', 'Alpha 投資戰情室 V58.6 系統日誌已啟動');
     return () => { console.log = originalLog; console.warn = originalWarn; console.error = originalError; };
   }, [addLog]);
 
@@ -3181,7 +3308,7 @@ const App = () => {
     const today = getTodayDate();
     // 嚴格檢查 4 項 FRED 指標皆齊全 (&&)，避免部分殘缺鎖死當日快取
     const hasCompleteFredData = (d) => !!(d && d.fedRate && d.usCpiYoY && d.usUnrate && d.spread10Y2Y);
-    const hasExtendedMetrics = (d) => !!(d && d.us10Y?.roc5dBps !== undefined && d.spread10Y2Y?.delta5dBps !== undefined);
+    const hasExtendedMetrics = (d) => !!(d && d.us10Y?.roc5dBps !== undefined && d.spread10Y2Y?.delta5dBps !== undefined && d.vix?.below20Streak !== undefined);
     let lastValid = {};
     try { lastValid = JSON.parse(localStorage.getItem('alpha_macro_last_valid') || '{}') || {}; } catch (e) { lastValid = {}; }
     if (forceRefresh) {
@@ -3216,6 +3343,12 @@ const App = () => {
               dataSource = 'GAS 雲端';
               if (gasResult.isYieldRocPaused !== undefined) {
                 persistYieldRocState(Boolean(gasResult.isYieldRocPaused));
+              }
+              if (gasResult.vixTiltActive !== undefined) {
+                persistVixTiltState(Boolean(gasResult.vixTiltActive));
+              }
+              if (gasResult.bearSteepTiltActive !== undefined) {
+                persistBearSteepTiltState(Boolean(gasResult.bearSteepTiltActive));
               }
               if (hasCompleteFredData(gasResult) && hasExtendedMetrics(gasResult)) {
                 const enrichedGas = { ...gasResult, _source: dataSource };
@@ -3262,6 +3395,12 @@ const App = () => {
                   if (dataSource === '前端直抓') dataSource = '試算表快取';
                   if (sheetResult.isYieldRocPaused !== undefined) {
                     persistYieldRocState(Boolean(sheetResult.isYieldRocPaused));
+                  }
+                  if (sheetResult.vixTiltActive !== undefined) {
+                    persistVixTiltState(Boolean(sheetResult.vixTiltActive));
+                  }
+                  if (sheetResult.bearSteepTiltActive !== undefined) {
+                    persistBearSteepTiltState(Boolean(sheetResult.bearSteepTiltActive));
                   }
                 }
               }
@@ -3439,7 +3578,12 @@ const App = () => {
             const recent20 = series.slice(-20);
             const peak20d = recent20.length > 0 ? Math.max(...recent20.map(d => d.high || d.close), price) : price;
             const retreatPct = peak20d > 0 ? parseFloat((((price - peak20d) / peak20d) * 100).toFixed(2)) : 0;
-            return { value: parseFloat(price.toFixed(2)), changePct: parseFloat(changePct.toFixed(2)), peak20d: parseFloat(peak20d.toFixed(2)), retreatPct };
+            let below20Streak = 0;
+            for (let k = series.length - 1; k >= 0; k--) {
+              if (series[k].close < 20) below20Streak++;
+              else break;
+            }
+            return { value: parseFloat(price.toFixed(2)), changePct: parseFloat(changePct.toFixed(2)), peak20d: parseFloat(peak20d.toFixed(2)), retreatPct, below20Streak };
           }
           return { value: parseFloat(price.toFixed(2)), changePct: parseFloat(changePct.toFixed(2)) };
         } catch (e) { return null; }
@@ -3450,7 +3594,7 @@ const App = () => {
         (preMerged.usUnrate && preMerged.usUnrate.sahmValue !== undefined) ? Promise.resolve(preMerged.usUnrate) : fetchFred('UNRATE', 'unrate'),
         (preMerged.spread10Y2Y && preMerged.spread10Y2Y.delta5dBps !== undefined) ? Promise.resolve(preMerged.spread10Y2Y) : fetchFred('T10Y2Y', 'spread'),
         (preMerged.us10Y && preMerged.us10Y.roc5dBps !== undefined) ? Promise.resolve(preMerged.us10Y) : fetchYahooMacro('^TNX', 'tnx'),
-        (preMerged.vix && preMerged.vix.peak20d !== undefined) ? Promise.resolve(preMerged.vix) : fetchYahooMacro('^VIX', 'vix'),
+        (preMerged.vix && preMerged.vix.peak20d !== undefined && preMerged.vix.below20Streak !== undefined) ? Promise.resolve(preMerged.vix) : fetchYahooMacro('^VIX', 'vix'),
         preMerged.dxy ? Promise.resolve(preMerged.dxy) : fetchYahooMacro('DX-Y.NYB', 'basic'),
         preMerged.twii ? Promise.resolve(preMerged.twii) : fetchYahooMacro('^TWII', 'basic')
       ]);
@@ -3488,7 +3632,7 @@ const App = () => {
     } finally {
       setMacroLoading(false);
     }
-  }, [gasWebAppUrl, sheetUrl, reportSheetUrl, persistYieldRocState]);
+  }, [gasWebAppUrl, sheetUrl, reportSheetUrl, persistYieldRocState, persistVixTiltState, persistBearSteepTiltState]);
   const processData = (data, pricesMap, extraMap = {}) => {
     const currentUsdRate = pricesMap['TWD=X'] || 30; 
     const enrichedData = data.map((item, index) => {
@@ -3737,8 +3881,12 @@ const App = () => {
     const allocationStr = allocationData.map(d => `${d.name} ${formatPercent(d.percentage)}`).join(', ');
 	const y10ValHealth = macroData?.us10Y?.value ?? (usBondYields['10Y'] ? Number(usBondYields['10Y']) : null);
 	const adviceHealth = evaluateMacroAdvice(macroData, y10ValHealth);
-	const targetPlanHealth = evaluateMacroTargetAllocation({macroData, advice: adviceHealth, yieldRocPaused, holdings: aggregatedHoldings, investmentSettings });
-	const targetGapStr = targetPlanHealth.buckets.map(b => `${b.label}: 目前${b.actualPct.toFixed(1)}%/目標${b.targetPct}%(差異${b.diffPct >= 0 ? '+' : ''}${b.diffPct.toFixed(1)}%)`).join('、');
+	const targetPlanHealth = evaluateMacroTargetAllocation({
+      macroData, advice: adviceHealth, yieldRocPaused, vixTiltActive, bearSteepTiltActive, holdings: aggregatedHoldings, investmentSettings
+    });
+    const targetGapStr = targetPlanHealth.buckets
+      .map(b => `${b.label}: 目前${b.actualPct.toFixed(1)}%/目標${b.targetPct}%(差異${b.diffPct >= 0 ? '+' : ''}${b.diffPct.toFixed(1)}%${b.isCorePassiveDilution ? '｜防禦期核心只停買稀釋、不主動殺低賣出' : ''})`)
+      .join('、');
     const macroContextStr = formatMacroPromptText(macroData);
     const prompt = `角色：首席風險經理與投資長。
 評估投資組合：總資產${formatCurrency(summary.totalValue)}, 總損益${formatCurrency(summary.totalPL)}, 類別配置：${allocationStr}。
@@ -4699,6 +4847,8 @@ ${signalRules}
     const savedWebAuto = localStorage.getItem('enable_web_auto_analysis');
     const savedRightSide = localStorage.getItem('alpha_right_side_states');
     const savedYieldRocPaused = localStorage.getItem('alpha_yield_roc_paused');
+    const savedVixTilt = localStorage.getItem('alpha_vix_tilt_active');
+    const savedBearSteepTilt = localStorage.getItem('alpha_bear_steep_tilt_active');
 	const savedTrailingExec = localStorage.getItem('alpha_trailing_exec_states');
     if (savedTrailingExec) { try { setTrailingExecStates(JSON.parse(savedTrailingExec)); } catch (e) {} }
 	const savedWatchlist = localStorage.getItem('alpha_watchlist');
@@ -4715,7 +4865,9 @@ ${signalRules}
     if (savedReportUrl) setReportSheetUrl(savedReportUrl);
     if (savedGasUrl) setGasWebAppUrl(savedGasUrl);
     if (savedRightSide) { try { setRightSideStates(JSON.parse(savedRightSide)); } catch (e) {} }
-    if (savedYieldRocPaused !== null) setYieldRocPaused(savedYieldRocPaused === 'true');
+	if (savedYieldRocPaused !== null) setYieldRocPaused(savedYieldRocPaused === 'true');
+    if (savedVixTilt !== null) setVixTiltActive(savedVixTilt === 'true');
+    if (savedBearSteepTilt !== null) setBearSteepTiltActive(savedBearSteepTilt === 'true');
     if (savedSyncedReports) {
       try {
         const parsed = JSON.parse(savedSyncedReports);
@@ -4874,7 +5026,7 @@ ${signalRules}
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex items-center justify-between h-16">
           <div className="flex items-center">
             <div className="bg-blue-600 p-2 rounded-lg"><TrendingUp className="h-6 w-6 text-white" /></div>
-            <span className="ml-3 text-xl font-bold tracking-wider">Alpha 投資戰情室 <span className="text-xs font-mono text-blue-400 bg-blue-950/60 px-2 py-0.5 rounded border border-blue-500/30 ml-1">V58.5</span></span>
+            <span className="ml-3 text-xl font-bold tracking-wider">Alpha 投資戰情室 <span className="text-xs font-mono text-blue-400 bg-blue-950/60 px-2 py-0.5 rounded border border-blue-500/30 ml-1">V58.6</span></span>
             {usdRate !== 1 && <span className="ml-4 text-xs bg-slate-700 px-2 py-1 rounded text-slate-300 flex items-center"><Globe className="w-3 h-3 mr-1"/> USD/TWD: {usdRate.toFixed(2)}</span>}
           </div>
           <div className="flex space-x-4">{['overview', 'history', 'chat', 'holdings', 'config'].map(tab => (<button key={tab} onClick={() => setActiveTab(tab)} className={`px-3 py-2 rounded-md text-sm font-medium transition-colors ${activeTab === tab ? 'bg-slate-900 text-blue-400' : 'text-slate-300 hover:bg-slate-700'}`}>{tab === 'overview' ? '資產總覽' : tab === 'history' ? '歷史走勢' : tab === 'chat' ? 'AI 助理' : tab === 'holdings' ? '持股明細' : '設定'}</button>))}</div>
@@ -4902,6 +5054,8 @@ ${signalRules}
                 macroData,
                 advice,
                 yieldRocPaused,
+                vixTiltActive,
+                bearSteepTiltActive,
                 holdings: aggregatedHoldings,
                 investmentSettings
               });
