@@ -15,43 +15,23 @@ import {
 } from 'lucide-react';
 
 /**
- * Alpha 投資戰情室 - 雲端自動 AI 分析引擎 (V58.6 帳本閉環與波段狀態機完整版)
- * [V58.6 核心升級]
- * 1. VIX 連續低於 20 天數精算 (below20Streak)：
- *    - fetchYahooMacroForGas('^VIX', 'vix') 利用現有近 1 個月日線序列計算末尾連續收盤 < 20 之交易日天數（零額外 API 成本）。
- * 2. 戰術微調雙遲滯狀態機持久化 (evaluateMacroTiltHysteresisForGas)：
- *    - 恐慌高波動微調 (VIX_TILT_ACTIVE)：VIX > 25 觸發；須回落至 VIX < 20 且連續站穩 3 個交易日才解除。
- *    - 高利率熊陡微調 (BEAR_STEEP_TILT_ACTIVE)：10Y ROC 暫緩中，或熊陡且 10Y >= 4.5% 觸發；須 ROC 解鎖且 (10Y < 4.3% 或轉為牛陡) 才解除，防止高檔橫盤洗盤。
- *    - 狀態同步寫入 PropertiesService 與 AI_總經數據分頁，並隨 GET_MACRO 回傳前端，確保桌機／手機完全一致。
- * 3. 牛陡加碼債券 10Y >= 4.0% 殖利率地板：
- *    - evaluateMacroStrategyFiltersForGas 中，債券型核心 (BOND_CORE) 於降息牛陡情境改為須 10Y >= 4.0% 才給予 1.25x 加碼權重；跌破 4.0% 維持 1.0x，消除與 V58.5 低利率 (<3.5%) 輪動減碼之間的策略衝突。
- * 4. 景氣築底 (DEPRESSION) 策略提示平滑對齊：
- *    - 對齊前端 40/10/30/20 深蹲承接架構，以右側確認分批進場承接核心並搭配長債鎖高息。
- * [V58.5 核心升級 - 債券型核心 (BOND_CORE) 方案 B]
- * 1. 依存續期間自動分級 (isLongTermBondForGas)：
- *    - 長天期債 (20Y/25Y/30Y/TLT 等)：波段曾賺 >= +18% 啟動鎖利；第一道回撤 -6% 減碼 35% (REDUCE)、第二道回撤 -10% 減碼剩餘 50% (REDUCE)。
- *    - 中短天期／一般債 (7-10Y/投等債等)：波段曾賺 >= +10% 啟動鎖利；第一道回撤 -4% 減碼 35% (REDUCE)、第二道回撤 -7% 減碼剩餘 50% (REDUCE)。
- * 2. 核心領息底倉保護 (永不因移動鎖利觸發 SELL_ALL)：
- *    - BOND_CORE 強制鎖定 allowSellAll = false，完成兩段減碼後保留約 32.5% 核心領息／股災避險底倉，不再重複觸發鎖利。
- * 3. 低利率輪動與過熱減碼重校：
- *    - 一般逢高減碼 (20%) 門檻調整為長債獲利 >= +12% / 中短債 >= +8%，連動 RSI > 72、月線乖離 (+4% / +2.5%)、ETF 異常溢價與 10Y 殖利率 < 3.5% 股債輪動訊號。
- * * [V58.4 核心升級]
- * 1. 支援「現金/高利率定存」交易明細類別：
- *    - 新增 isCashOrDepositForGas(category, symbol) 統一辨識「現金/高利率定存」、「定存」、「現金」、「活存」、「-TD」、「-CASH」等防禦型資產。
- *    - 雲端帳本重播 (buildLedgerMapForGas)、自動排程 (runAutoAnalysis) 與觀察名單 (readWatchlistFromSheet) 自動略過現金／定存項目，避免浪費 Yahoo／Gemini 額度並與前端總資產計算保持一致。
- * [V58.3 核心升級]
- * 1. 觀察名單雲端分頁與自動投資評估 (AI_觀察名單)：
- *    - 新增「AI_觀察名單」分頁 (標的 / 名稱 / 類別 / 加入時間 / 備註)，支援從網頁端新增／移除，亦可直接在 Google 試算表手動增修。
- *    - 每日定時排程 (08:30 / 12:00) 會自動合併「工作表1」持倉與「AI_觀察名單」標的進行深度分析，評估是否適合首次建倉或啟動定期定額，結果直接寫入「AI_分析報告」。
- *    - 觀察名單標的在分析時自動進入【觀察名單建倉評估模式】，鎖定不輸出 REDUCE / SELL_ALL，專注依右側確認、10Y ROC、動態利差補償與景氣儀表板判斷進場時機。
- * 2. 全欄位策略設定即時雙向同步 (UPDATE_SYMBOL_SETTING)：
- *    - 新增 ADD_WATCHLIST、REMOVE_WATCHLIST、UPDATE_SYMBOL_SETTING 端點；網頁端調整任一標的（含觀察名單）之策略分類、DCA、加碼1/2、自動分析開關時，即時寫回「AI_策略設定」，確保雲端排程 100% 依最新設定執行。
- *    - GET_REPORTS 同步回傳 watchlist 陣列，桌機、手機與 Google 試算表三端即時一致。
+ * Alpha 投資戰情室 - 雲端自動 AI 分析引擎 (V58.7 衰退期實體經濟確認門檻與雙遲滯狀態機完整版)
  *
- * [承襲 V58.1 / V57.2 完整功能]
+ * [V58.7 核心升級]
+ * 1. 衰退期 (RECESSION) 實體經濟確認門檻 (evaluateMacroAdviceForGas)：
+ *    - 新增 hasRealEconomyWeakness (失業率 >= 4.3% 或薩姆規則 >= 0.50 已觸發) 與 isCurveInverted (10Y-2Y 利差 < 0)。
+ *    - RECESSION 判定修正為：(利差倒掛且失業率 >= 4.5%) 或 (薩姆規則觸發且紅燈 >= 2) 或 (紅燈 >= 4 且具實體轉弱或倒掛確認)。
+ *    - 避免就業仍健康 (<4.3%) 且曲線未倒掛時，僅因高通膨／高利率／強美元疊加台股單日重挫湊滿 4 紅燈而誤判為經濟衰退，精準留於「高通膨修正．警戒區 (EXPANSION 紅燈)」。
+ *
+ * [承襲 V58.6 / V58.5 / V58.4 / V58.3 / V58.2 / V58.1 / V58-A / V57.2 完整功能]
+ * - VIX 連續低於 20 交易日天數 (below20Streak) × 戰術微調雙遲滯狀態機 (VIX_TILT_ACTIVE / BEAR_STEEP_TILT_ACTIVE) × 牛陡加碼債券 10Y >= 4.0% 殖利率地板
+ * - 債券型核心 (BOND_CORE) 方案 B：長債 +18%(-6% 減35% / -10% 減剩餘50%)、中短債 +10%(-4% / -7%)，永不因鎖利全清，保留約 32.5% 核心領息底倉
+ * - 支援「現金/高利率定存」帳本與排程排除 (isCashOrDepositForGas)
+ * - 分析報告時間 A 欄純文字格式 (@) 與 GET_REPORTS UTC+8 時區還原，根治慢 8 小時問題
+ * - Yahoo query1/query2 雙主機 ＋ 證交所 (TWSE STOCK_DAY) ／ 櫃買中心 (TPEx tradingStock) 官方月日線補齊 ＋ GET_HISTORY 端點
+ * - 觀察名單雲端分頁 (AI_觀察名單) 與全欄位策略雙向同步 (UPDATE_SYMBOL_SETTING / ADD_WATCHLIST / REMOVE_WATCHLIST)
  * - 程式級停利／停損明確價位與賣出股數執行引擎 (buildExitExecutionPlanForGas)
  * - 帳本閉環 (移動加權平均成本 × 出清歸零自動重置波段與右側確認邊界 × 鎖利防重複 SET_TRAILING_EXEC)
- * - 三類標的差異化策略 (MARKET_CORE / BOND_CORE / THEME_SATELLITE) × 右側確認 × 10Y ROC × 動態利差補償 × 多源總經高可用架構
  */
 
 const DEMO_DATA = [
@@ -1711,6 +1691,8 @@ const evaluateMacroAdvice = (m, fallback10Y) => {
   const twiiPct = m?.twii?.changePct ?? null;
   const spread = m?.spread10Y2Y?.value ?? null;
   const unrate = m?.usUnrate?.value ?? null;
+  const sahmVal = m?.usUnrate?.sahmValue != null ? Number(m.usUnrate.sahmValue) : null;
+  const isSahmTriggered = Boolean(m?.usUnrate?.isSahmTriggered === true || (sahmVal != null && sahmVal >= 0.5));
   const dxy = m?.dxy?.value ?? null;
   const dxyPct = m?.dxy?.changePct ?? null;
 
@@ -1801,19 +1783,24 @@ const evaluateMacroAdvice = (m, fallback10Y) => {
   const redCount = cards.filter(c => c.level === 'red').length;
   const yellowCount = cards.filter(c => c.level === 'yellow').length;
 
+  // V58.7：衰退期實體經濟確認門檻（避免就業仍健康且曲線未倒掛時，僅因台股單日重挫湊滿 4 紅燈而誤判衰退）
+  const hasRealEconomyWeakness = (unrate != null && unrate >= 4.3) || isSahmTriggered;
+  const isCurveInverted = spread != null && spread < 0;
+  const hasRecessionConfirm = hasRealEconomyWeakness || isCurveInverted;
+
   let cyclePhase = 'EXPANSION';
   let cycleAngle = 55;
   let positionLabel = '溫和擴張．觀察區';
   let positionTone = 'yellow';
   let strategyTip = '股債平衡 ｜ 核心紀律定期定額 ｜ 衛星逢低分批加碼';
 
-   if (unrate != null && unrate >= 5.0 && (spread != null && spread < 0 || (vix != null && vix >= 28))) {
+  if (unrate != null && unrate >= 5.0 && (isCurveInverted || (vix != null && vix >= 28))) {
     cyclePhase = 'DEPRESSION';
     cycleAngle = 225;
     positionLabel = '景氣築底．深蹲佈局';
     positionTone = 'purple';
     strategyTip = '深蹲承接核心 ｜ 佈局長債鎖定高息 ｜ 依右側確認分批消化現金';
-  } else if ((spread != null && spread < 0 && unrate != null && unrate >= 4.5) || redCount >= 4) {
+  } else if ((isCurveInverted && unrate != null && unrate >= 4.5) || (isSahmTriggered && redCount >= 2) || (redCount >= 4 && hasRecessionConfirm)) {
     cyclePhase = 'RECESSION';
     cycleAngle = 132;
     positionLabel = '景氣放緩．衰退警戒';
@@ -1821,7 +1808,7 @@ const evaluateMacroAdvice = (m, fallback10Y) => {
     strategyTip = '高度防禦 ｜ 核心停買不殺低 ｜ 降低衛星並拉高長債與現金比重';
   } else if (redCount >= 2 || inflationLevel === 'red' || bondLevel === 'red') {
     cyclePhase = 'EXPANSION';
-    cycleAngle = 66;
+    cycleAngle = redCount >= 4 ? 76 : 66;
     positionLabel = '高通膨修正．警戒區';
     positionTone = 'red';
     strategyTip = '防禦優先 ｜ 衛星嚴守停損 ｜ 核心保留現金分批佈局';
@@ -2543,7 +2530,7 @@ const App = () => {
     console.log = (...args) => handleLog('info', originalLog, ...args);
     console.warn = (...args) => handleLog('warn', originalWarn, ...args);
     console.error = (...args) => handleLog('error', originalError, ...args);
-    addLog('ok', 'INIT', 'Alpha 投資戰情室 V58.6 系統日誌已啟動');
+    addLog('ok', 'INIT', 'Alpha 投資戰情室 V58.7 系統日誌已啟動');
     return () => { console.log = originalLog; console.warn = originalWarn; console.error = originalError; };
   }, [addLog]);
 
@@ -5026,7 +5013,7 @@ ${signalRules}
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex items-center justify-between h-16">
           <div className="flex items-center">
             <div className="bg-blue-600 p-2 rounded-lg"><TrendingUp className="h-6 w-6 text-white" /></div>
-            <span className="ml-3 text-xl font-bold tracking-wider">Alpha 投資戰情室 <span className="text-xs font-mono text-blue-400 bg-blue-950/60 px-2 py-0.5 rounded border border-blue-500/30 ml-1">V58.6</span></span>
+            <span className="ml-3 text-xl font-bold tracking-wider">Alpha 投資戰情室 <span className="text-xs font-mono text-blue-400 bg-blue-950/60 px-2 py-0.5 rounded border border-blue-500/30 ml-1">V58.7</span></span>
             {usdRate !== 1 && <span className="ml-4 text-xs bg-slate-700 px-2 py-1 rounded text-slate-300 flex items-center"><Globe className="w-3 h-3 mr-1"/> USD/TWD: {usdRate.toFixed(2)}</span>}
           </div>
           <div className="flex space-x-4">{['overview', 'history', 'chat', 'holdings', 'config'].map(tab => (<button key={tab} onClick={() => setActiveTab(tab)} className={`px-3 py-2 rounded-md text-sm font-medium transition-colors ${activeTab === tab ? 'bg-slate-900 text-blue-400' : 'text-slate-300 hover:bg-slate-700'}`}>{tab === 'overview' ? '資產總覽' : tab === 'history' ? '歷史走勢' : tab === 'chat' ? 'AI 助理' : tab === 'holdings' ? '持股明細' : '設定'}</button>))}</div>
