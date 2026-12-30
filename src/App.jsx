@@ -15,16 +15,19 @@ import {
 } from 'lucide-react';
 
 /**
- * Alpha 投資戰情室 - 雲端自動 AI 分析引擎 (V58.7 衰退期實體經濟確認門檻與雙遲滯狀態機完整版)
+ * Alpha 投資戰情室 - 雲端自動 AI 分析引擎 (V58.8 新增買賣交易寫回與雙視角 KPI 支援版)
  *
- * [V58.7 核心升級]
- * 1. 衰退期 (RECESSION) 實體經濟確認門檻 (evaluateMacroAdviceForGas)：
- *    - 新增 hasRealEconomyWeakness (失業率 >= 4.3% 或薩姆規則 >= 0.50 已觸發) 與 isCurveInverted (10Y-2Y 利差 < 0)。
- *    - RECESSION 判定修正為：(利差倒掛且失業率 >= 4.5%) 或 (薩姆規則觸發且紅燈 >= 2) 或 (紅燈 >= 4 且具實體轉弱或倒掛確認)。
- *    - 避免就業仍健康 (<4.3%) 且曲線未倒掛時，僅因高通膨／高利率／強美元疊加台股單日重挫湊滿 4 紅燈而誤判為經濟衰退，精準留於「高通膨修正．警戒區 (EXPANSION 紅燈)」。
+ * [V58.8 核心升級]
+ * 1. 新增 ADD_TRADE POST API 端點 (寫回 Google 試算表「工作表1」)：
+ *    - 支援 LockService 併發鎖定，避免多裝置同時寫入造成覆蓋。
+ *    - 動態對應標題列欄位（日期 / 標的 / 名稱 / 類別 / 方向 / 價格 / 股數 / 策略 / 金額 / 自動分析）；若「工作表1」尚未建立「方向」等欄位會自動補建於表頭尾端。
+ *    - 寫入前強制將「日期」與「標的」儲存格設為純文字格式 (@)，防止台股代號（如 0050）去零或日期自動變形。
+ *    - 若為新進非現金標的且「AI_策略設定」尚未存在該標的，自動初始化預設策略分類。
+ *    - 搭配前端雙視角 KPI（總資產含現金、投入成本／未實現損益／主 ROI 僅計股債並於副標保留含現金對照）。
  *
- * [承襲 V58.6 / V58.5 / V58.4 / V58.3 / V58.2 / V58.1 / V58-A / V57.2 完整功能]
- * - VIX 連續低於 20 交易日天數 (below20Streak) × 戰術微調雙遲滯狀態機 (VIX_TILT_ACTIVE / BEAR_STEEP_TILT_ACTIVE) × 牛陡加碼債券 10Y >= 4.0% 殖利率地板
+ * [承襲 V58.7 / V58.6 / V58.5 / V58.4 / V58.3 / V58.2 / V58.1 / V58-A / V57.2 完整功能]
+ * - 衰退期 (RECESSION) 實體經濟確認門檻（就業轉弱或利差倒掛確認，避免台股單日重挫誤判衰退）
+ * - VIX 連續低於 20 交易日天數 (below20Streak) × 戰術微調雙遲滯狀態機 × 牛陡加碼債券 10Y >= 4.0% 殖利率地板
  * - 債券型核心 (BOND_CORE) 方案 B：長債 +18%(-6% 減35% / -10% 減剩餘50%)、中短債 +10%(-4% / -7%)，永不因鎖利全清，保留約 32.5% 核心領息底倉
  * - 支援「現金/高利率定存」帳本與排程排除 (isCashOrDepositForGas)
  * - 分析報告時間 A 欄純文字格式 (@) 與 GET_REPORTS UTC+8 時區還原，根治慢 8 小時問題
@@ -1683,6 +1686,831 @@ const TargetAllocationPanel = ({ allocationPlan, advice }) => {
   );
 };
 
+// V58.8：雙視角 4 張 KPI 摘要卡片（總資產含現金；投入成本／損益／主 ROI 僅計股債投資部位）
+const KpiSummaryCards = ({ summary, className = '' }) => {
+  const kpiItems = [
+    {
+      label: '總資產現值',
+      value: formatCurrency(summary.totalValue),
+      sub: `投資 ${formatCurrency(summary.investedValue)} ｜ 現金 ${formatCurrency(summary.cashValue)} (${summary.cashWeightPct.toFixed(1)}%)`,
+      icon: DollarSign,
+      color: 'text-yellow-400',
+      bg: 'bg-blue-900/50',
+      iColor: 'text-blue-400'
+    },
+    {
+      label: '投入成本 (不含現金)',
+      value: formatCurrency(summary.investedCost),
+      sub: `含現金總本金 ${formatCurrency(summary.totalCostWithCash)}`,
+      icon: Briefcase,
+      color: 'text-white',
+      bg: 'bg-purple-900/50',
+      iColor: 'text-purple-400'
+    },
+    {
+      label: '未實現淨損益 (已扣稅費)',
+      value: `${summary.investedPL > 0 ? '+' : ''}${formatCurrency(summary.investedPL)}`,
+      sub: summary.hasForeignCash
+        ? `外幣匯兌 ${summary.cashFxPL >= 0 ? '+' : ''}${formatCurrency(summary.cashFxPL)} ｜ 已實現 ${summary.totalRealizedPL >= 0 ? '+' : ''}${formatCurrency(summary.totalRealizedPL)}`
+        : `累計已實現 ${summary.totalRealizedPL >= 0 ? '+' : ''}${formatCurrency(summary.totalRealizedPL)}`,
+      icon: summary.investedPL >= 0 ? ArrowUpCircle : ArrowDownCircle,
+      color: summary.investedPL >= 0 ? 'text-red-500' : 'text-green-500',
+      bg: summary.investedPL >= 0 ? 'bg-red-900/30' : 'bg-green-900/30',
+      iColor: summary.investedPL >= 0 ? 'text-red-500' : 'text-green-500'
+    },
+    {
+      label: '投資報酬率 (ROI)',
+      value: `${summary.investedROI > 0 ? '+' : ''}${formatPercent(summary.investedROI)}`,
+      sub: `含現金總報酬 ${summary.totalROIWithCash > 0 ? '+' : ''}${formatPercent(summary.totalROIWithCash)}`,
+      icon: PieIcon,
+      color: summary.investedROI >= 0 ? 'text-red-500' : 'text-green-500',
+      bg: 'bg-slate-700',
+      iColor: 'text-slate-300'
+    }
+  ];
+
+  return (
+    <div className={`grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4 ${className}`}>
+      {kpiItems.map((item, idx) => (
+        <div key={idx} className="bg-slate-800 p-4 sm:p-5 rounded-xl border border-slate-700 shadow flex items-center">
+          <div className={`flex-shrink-0 ${item.bg} rounded-md p-3`}>
+            <item.icon className={`h-6 w-6 ${item.iColor}`} />
+          </div>
+          <div className="ml-4 flex-1 min-w-0">
+            <p className="text-xs sm:text-sm font-medium text-slate-400 truncate">{String(item.label)}</p>
+            <p className={`${getResponsiveFontSize(item.value)} font-bold ${item.color} whitespace-nowrap overflow-hidden text-ellipsis`}>
+              {String(item.value)}
+            </p>
+            {item.sub && (
+              <p className="text-[10px] sm:text-[11px] text-slate-400/90 mt-1 leading-tight truncate" title={String(item.sub)}>
+                {String(item.sub)}
+              </p>
+            )}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+};
+
+// V58.8：買賣／定存交易記帳彈窗（支援 目前持股 / 觀察名單 / 自行輸入，寫回 Google 表單「工作表1」）
+const TRADE_STRATEGY_OPTIONS = {
+  '買入': ['基礎買入', '金字塔_S1', '金字塔_S2', '金字塔_S3', 'K值超賣', 'MA60有撐', 'MA120有撐', 'MA240有撐', '右側確認', '定存'],
+  '減碼': ['逢高減碼', '鎖利1', '鎖利2', '轉投股市'],
+  '出清': ['鎖利3', 'ATR停損', '硬停損', '獲利出清']
+};
+
+const TradeRecordModal = ({
+  isOpen, onClose, onSubmit, isSubmitting,
+  holdings = [], clearedHoldings = [], watchlist = [],
+  realTimePrices = {}, usdRate = 1, feeDiscount = 1,
+  gasWebAppUrl = '', prefill = null, onGoConfig
+}) => {
+  const [sourceMode, setSourceMode] = useState('HOLDING');
+  const [symbol, setSymbol] = useState('');
+  const [name, setName] = useState('');
+  const [category, setCategory] = useState('股票');
+  const [profile, setProfile] = useState('MARKET_CORE');
+  const [date, setDate] = useState(getTodayTaipeiDateStr());
+  const [direction, setDirection] = useState('買入');
+  const [price, setPrice] = useState('');
+  const [shares, setShares] = useState('');
+  const [fxRate, setFxRate] = useState('32');
+  const [amount, setAmount] = useState('');
+  const [amountManual, setAmountManual] = useState(false);
+  const [applyFeeTax, setApplyFeeTax] = useState(false);
+  const [strategyOption, setStrategyOption] = useState('基礎買入');
+  const [customStrategy, setCustomStrategy] = useState('');
+  const [autoAnalyze, setAutoAnalyze] = useState(true);
+  const [formError, setFormError] = useState('');
+
+  const allHoldingMap = useMemo(() => {
+    const map = {};
+    holdings.forEach(h => { map[String(h['標的']).toUpperCase()] = h; });
+    return map;
+  }, [holdings]);
+
+  const computeAutoFx = useCallback((sym, cat) => {
+    const isCash = isCashOrDeposit(cat, sym);
+    const cashCurr = isCash ? getCashCurrencyCode(sym) : null;
+    if (isCash && cashCurr && cashCurr !== 'TWD') {
+      const fxTicker = cashCurr === 'USD' ? 'TWD=X' : `${cashCurr}TWD=X`;
+      return Number(realTimePrices[fxTicker] || (cashCurr === 'USD' ? (usdRate > 1 ? usdRate : 32) : 1));
+    }
+    if (!isCash && isUsAsset(sym)) {
+      return Number(realTimePrices['TWD=X'] || (usdRate > 1 ? usdRate : 32));
+    }
+    return 1;
+  }, [realTimePrices, usdRate]);
+
+  const applySymbolPreset = useCallback((symRaw, itemName, itemCat, preferredDir = null) => {
+    const sym = String(symRaw || '').trim().toUpperCase();
+    const cat = itemCat || (String(itemName || '').includes('債') ? '債券' : '股票');
+    const isCash = isCashOrDeposit(cat, sym);
+    const cashCurr = isCash ? getCashCurrencyCode(sym) : null;
+    const isForeignCash = Boolean(isCash && cashCurr && cashCurr !== 'TWD');
+    const liveFx = computeAutoFx(sym, cat);
+    const nextDir = preferredDir || '買入';
+    const nextPrice = isCash ? '1' : (realTimePrices[sym] != null ? String(realTimePrices[sym]) : '');
+
+    setSymbol(sym);
+    setName(itemName || sym);
+    setCategory(cat);
+    setProfile(getDefaultStrategyProfile(sym, itemName || sym, cat, 'CORE'));
+    setFxRate(liveFx > 0 ? liveFx.toFixed(2) : '1');
+    setPrice(nextPrice);
+    setShares(isCash && !isForeignCash ? '' : (nextDir === '出清' && allHoldingMap[sym] ? String(allHoldingMap[sym].shares) : ''));
+    setAmount('');
+    setAmountManual(false);
+    setDirection(nextDir);
+    setStrategyOption(isCash ? '定存' : (TRADE_STRATEGY_OPTIONS[nextDir]?.[0] || '基礎買入'));
+    setCustomStrategy('');
+    setAutoAnalyze(!isCash);
+    setFormError('');
+  }, [computeAutoFx, realTimePrices, allHoldingMap]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setDate(getTodayTaipeiDateStr());
+    setFormError('');
+    setApplyFeeTax(false);
+    setCustomStrategy('');
+    setAmountManual(false);
+
+    if (prefill?.symbol) {
+      const symUpper = String(prefill.symbol).trim().toUpperCase();
+      const targetMode = prefill.sourceMode || (allHoldingMap[symUpper] ? 'HOLDING' : (watchlist.some(w => String(w['標的']).toUpperCase() === symUpper) ? 'WATCHLIST' : 'CUSTOM'));
+      setSourceMode(targetMode);
+      applySymbolPreset(symUpper, prefill.name || allHoldingMap[symUpper]?.['名稱'] || symUpper, prefill.category || allHoldingMap[symUpper]?.['類別'] || '股票', prefill.direction || '買入');
+    } else if (holdings.length > 0) {
+      setSourceMode('HOLDING');
+      const first = holdings[0];
+      applySymbolPreset(first['標的'], first['名稱'], first['類別'], '買入');
+    } else if (watchlist.length > 0) {
+      setSourceMode('WATCHLIST');
+      const firstW = watchlist[0];
+      applySymbolPreset(firstW['標的'], firstW['名稱'], firstW['類別'], '買入');
+    } else {
+      setSourceMode('CUSTOM');
+      setSymbol('');
+      setName('');
+      setCategory('股票');
+      setProfile('MARKET_CORE');
+      setDirection('買入');
+      setPrice('');
+      setShares('');
+      setFxRate('1');
+      setAmount('');
+      setStrategyOption('基礎買入');
+      setAutoAnalyze(true);
+    }
+  }, [isOpen, prefill]);
+
+  const symClean = String(symbol || '').trim().toUpperCase();
+  const isCash = isCashOrDeposit(category, symClean);
+  const cashCurr = isCash ? getCashCurrencyCode(symClean) : null;
+  const isForeignCash = Boolean(isCash && cashCurr && cashCurr !== 'TWD');
+  const isUS = !isCash && isUsAsset(symClean);
+  const selectedHolding = symClean ? allHoldingMap[symClean] : null;
+  const isBrandNewSymbol = Boolean(symClean && !selectedHolding && !clearedHoldings.some(c => String(c['標的']).toUpperCase() === symClean) && !watchlist.some(w => String(w['標的']).toUpperCase() === symClean));
+
+  // 自動試算台幣金額 (使用者手動修改金額後即停止覆寫)
+  useEffect(() => {
+    if (!isOpen || amountManual) return;
+    if (isCash && !isForeignCash) return;
+    const pNum = Math.abs(parseFloat(price) || 0);
+    const sNum = Math.abs(parseFloat(shares) || 0);
+    const fxNum = (isUS || isForeignCash) ? Math.max(0.01, parseFloat(fxRate) || 1) : 1;
+    if (pNum <= 0 || sNum <= 0) {
+      setAmount('');
+      return;
+    }
+    const grossTwd = (isCash && isForeignCash) ? (sNum * fxNum) : (pNum * sNum * fxNum);
+    if (!isCash && !isUS && applyFeeTax) {
+      const fee = Math.round(grossTwd * 0.001425 * feeDiscount);
+      if (direction === '買入') {
+        setAmount(String(Math.round(grossTwd + fee)));
+      } else {
+        const aType = detectAssetType(symClean, name, category);
+        const taxRate = aType === 'ETF' ? 0.001 : (aType === 'BOND' ? 0 : 0.003);
+        const tax = Math.round(grossTwd * taxRate);
+        setAmount(String(Math.max(0, Math.round(grossTwd - fee - tax))));
+      }
+    } else {
+      setAmount(String(Math.round(grossTwd)));
+    }
+  }, [isOpen, price, shares, fxRate, applyFeeTax, direction, isCash, isForeignCash, isUS, feeDiscount, symClean, name, category, amountManual]);
+
+  if (!isOpen) return null;
+
+  const handleDirectionChange = (nextDir) => {
+    setDirection(nextDir);
+    setFormError('');
+    setAmountManual(false);
+    if (isCash) {
+      setStrategyOption(nextDir === '買入' ? '定存' : (nextDir === '減碼' ? '轉投股市' : '其他出清'));
+    } else {
+      setStrategyOption(TRADE_STRATEGY_OPTIONS[nextDir]?.[0] || '基礎買入');
+    }
+    if (nextDir === '出清' && selectedHolding) {
+      if (isCash && !isForeignCash) {
+        setAmount(String(Math.round(selectedHolding.costBasis || 0)));
+        setShares(String(Math.round(selectedHolding.costBasis || 0)));
+      } else {
+        setShares(String(selectedHolding.shares));
+      }
+    }
+  };
+
+  const handleQuickSellRatio = (ratio) => {
+    if (!selectedHolding) return;
+    setAmountManual(false);
+    if (isCash && !isForeignCash) {
+      const base = Math.round(selectedHolding.costBasis || 0);
+      const val = ratio >= 0.999 ? base : Math.max(1, Math.round(base * ratio));
+      setAmount(String(val));
+      setShares(String(val));
+    } else {
+      const qty = calcSellShares(selectedHolding.shares, ratio, isUS || isForeignCash);
+      setShares(String(qty));
+    }
+    if (ratio >= 0.999 && direction !== '出清') {
+      handleDirectionChange('出清');
+      if (isCash && !isForeignCash) {
+        const base = Math.round(selectedHolding.costBasis || 0);
+        setAmount(String(base));
+        setShares(String(base));
+      } else {
+        setShares(String(selectedHolding.shares));
+      }
+    }
+  };
+
+  const finalStrategy = strategyOption === '__CUSTOM__' ? String(customStrategy || '').trim() : strategyOption;
+  const numPrice = isCash ? 1 : Math.abs(parseFloat(price) || 0);
+  const numAmount = Math.abs(parseFloat(amount) || 0);
+  const numShares = (isCash && !isForeignCash) ? numAmount : Math.abs(parseFloat(shares) || 0);
+  const exceedWarning = Boolean(
+    direction !== '買入' && selectedHolding && (
+      (isCash && !isForeignCash && numAmount > selectedHolding.costBasis + 0.5) ||
+      ((!isCash || isForeignCash) && numShares > selectedHolding.shares + SHARE_EPSILON)
+    )
+  );
+
+  // 即時預覽買進後平均成本
+  let buyPreviewText = '';
+  if (direction === '買入' && selectedHolding && !isCash && numShares > 0 && numPrice > 0) {
+    const newTotalShares = selectedHolding.shares + numShares;
+    const oldBasis = isUS ? selectedHolding.costBasisRaw : selectedHolding.costBasis;
+    const addedBasis = isUS ? (numPrice * numShares) : (numAmount > 0 ? numAmount : numPrice * numShares);
+    const newAvg = newTotalShares > 0 ? (oldBasis + addedBasis) / newTotalShares : 0;
+    buyPreviewText = `買進後：總持股 ${formatSharesText(newTotalShares, isUS)}、預估均價 ${isUS ? '$' : ''}${newAvg.toFixed(2)}`;
+  }
+
+  const handleFormSubmit = async (e) => {
+    e.preventDefault();
+    setFormError('');
+    if (!gasWebAppUrl || !gasWebAppUrl.trim()) {
+      setFormError('請先至「設定」頁面填入 Google Apps Script 網頁應用程式網址');
+      return;
+    }
+    if (!date) {
+      setFormError('請選擇交易日期');
+      return;
+    }
+    if (!symClean) {
+      setFormError('請選擇或輸入標的代號');
+      return;
+    }
+    if (isCash) {
+      if (isForeignCash && numShares <= 0) {
+        setFormError('請輸入大於 0 的外幣金額');
+        return;
+      }
+      if (numAmount <= 0) {
+        setFormError('請輸入大於 0 的台幣交易本金金額');
+        return;
+      }
+    } else {
+      if (numPrice <= 0) {
+        setFormError('請輸入大於 0 的成交單價');
+        return;
+      }
+      if (numShares <= 0) {
+        setFormError('請輸入大於 0 的成交股數');
+        return;
+      }
+    }
+
+    const res = await onSubmit({
+      date,
+      symbol: symClean,
+      name: String(name || symClean).trim(),
+      category,
+      direction,
+      price: numPrice,
+      shares: numShares,
+      amount: numAmount > 0 ? Math.round(numAmount) : Math.round(numPrice * numShares),
+      strategy: finalStrategy || (isCash ? '定存' : (direction === '買入' ? '基礎買入' : direction)),
+      autoAnalyze: !isCash && autoAnalyze,
+      profile: (!isCash && isBrandNewSymbol) ? profile : ''
+    });
+    if (res && !res.ok && res.message) {
+      setFormError(res.message);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-[120] flex items-center justify-center bg-black/75 backdrop-blur-sm p-3 sm:p-4" onClick={() => !isSubmitting && onClose()}>
+      <div
+        className="w-full max-w-xl bg-slate-800 border border-slate-600 rounded-2xl shadow-2xl max-h-[92vh] overflow-y-auto custom-scrollbar"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="sticky top-0 z-10 flex items-center justify-between px-5 py-3.5 bg-slate-900/95 border-b border-slate-700 rounded-t-2xl">
+          <div className="flex items-center gap-2">
+            <PlusCircle className="w-5 h-5 text-emerald-400" />
+            <h3 className="text-base sm:text-lg font-bold text-white">記錄買賣交易（寫回 Google 表單）</h3>
+          </div>
+          <button
+            type="button"
+            disabled={isSubmitting}
+            onClick={onClose}
+            className="text-slate-400 hover:text-white transition-colors disabled:opacity-40"
+          >
+            <XCircle className="w-5 h-5" />
+          </button>
+        </div>
+
+        <form onSubmit={handleFormSubmit} className="p-4 sm:p-5 space-y-4">
+          {(!gasWebAppUrl || !gasWebAppUrl.trim()) && (
+            <div className="bg-amber-950/60 border border-amber-500/60 rounded-xl p-3 text-xs text-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <span>⚠️ 尚未設定 Google Apps Script 網址，無法將交易寫回試算表。</span>
+              <button
+                type="button"
+                onClick={() => { onClose(); if (onGoConfig) onGoConfig(); }}
+                className="px-2.5 py-1 rounded bg-amber-600 hover:bg-amber-500 text-white font-semibold shrink-0 self-start sm:self-auto"
+              >
+                前往設定
+              </button>
+            </div>
+          )}
+
+          {/* 標的來源三選一 */}
+          <div className="space-y-2">
+            <label className="block text-xs font-semibold text-slate-300">1. 選擇標的來源</label>
+            <div className="grid grid-cols-3 gap-2">
+              {[
+                { id: 'HOLDING', label: `目前持股 (${holdings.length})` },
+                { id: 'WATCHLIST', label: `觀察名單 (${watchlist.length})` },
+                { id: 'CUSTOM', label: '自行輸入' }
+              ].map(tab => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => {
+                    setSourceMode(tab.id);
+                    setFormError('');
+                    if (tab.id === 'HOLDING' && holdings.length > 0) {
+                      const f = holdings[0];
+                      applySymbolPreset(f['標的'], f['名稱'], f['類別'], direction);
+                    } else if (tab.id === 'WATCHLIST' && watchlist.length > 0) {
+                      const w = watchlist[0];
+                      applySymbolPreset(w['標的'], w['名稱'], w['類別'], '買入');
+                    } else if (tab.id === 'CUSTOM') {
+                      setAmountManual(false);
+                      if (allHoldingMap[symClean] || watchlist.some(w => String(w['標的']).toUpperCase() === symClean)) {
+                        setSymbol('');
+                        setName('');
+                        setPrice('');
+                        setShares('');
+                        setAmount('');
+                      }
+                    }
+                  }}
+                  className={`py-2 px-2 rounded-lg text-xs font-semibold border transition-colors ${sourceMode === tab.id ? 'bg-blue-600 border-blue-400 text-white shadow' : 'bg-slate-900/70 border-slate-700 text-slate-300 hover:bg-slate-700'}`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            {sourceMode === 'HOLDING' && (
+              <div>
+                <select
+                  value={symClean}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    const found = holdings.find(h => String(h['標的']).toUpperCase() === val)
+                      || clearedHoldings.find(c => String(c['標的']).toUpperCase() === val);
+                    if (found) applySymbolPreset(found['標的'], found['名稱'], found['類別'], found.hasPosition ? direction : '買入');
+                  }}
+                  className="w-full bg-slate-900 border border-slate-600 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-blue-400"
+                >
+                  {holdings.length === 0 && clearedHoldings.length === 0 && <option value="">目前無持股紀錄，請改用觀察名單或自行輸入</option>}
+                  {holdings.length > 0 && (
+                    <optgroup label="持有中部位">
+                      {holdings.map(h => (
+                        <option key={h['標的']} value={String(h['標的']).toUpperCase()}>
+                          {h['標的']} {h['名稱']}（{h.isCashDeposit ? `餘額 ${formatCurrency(h.marketValue)}` : `持 ${formatSharesText(h.shares, h.isUS)}`}）
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {clearedHoldings.length > 0 && (
+                    <optgroup label="已出清歷史標的（重新買回）">
+                      {clearedHoldings.map(c => (
+                        <option key={`clr-${c['標的']}`} value={String(c['標的']).toUpperCase()}>
+                          {c['標的']} {c['名稱']}（空手）
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                </select>
+                {selectedHolding && (
+                  <div className="mt-1.5 text-[11px] text-slate-400 flex flex-wrap gap-x-3 gap-y-0.5 font-mono">
+                    {selectedHolding.isCashDeposit ? (
+                      <span>目前帳面餘額：<b className="text-emerald-300">{formatCurrency(selectedHolding.marketValue)}</b></span>
+                    ) : (
+                      <>
+                        <span>剩餘持股：<b className="text-white">{formatSharesText(selectedHolding.shares, selectedHolding.isUS)}</b></span>
+                        <span>均價：<b className="text-slate-200">{selectedHolding.isUS ? '$' : ''}{formatPrice(selectedHolding.buyPriceRaw || selectedHolding.buyPrice)}</b></span>
+                        <span>現價：<b className="text-yellow-400">{selectedHolding.isUS ? '$' : ''}{formatPrice(selectedHolding.currentPriceRaw || selectedHolding.currentPrice)}</b></span>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {sourceMode === 'WATCHLIST' && (
+              <select
+                value={symClean}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  const found = watchlist.find(w => String(w['標的']).toUpperCase() === val);
+                  if (found) applySymbolPreset(found['標的'], found['名稱'], found['類別'], '買入');
+                }}
+                className="w-full bg-slate-900 border border-slate-600 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-cyan-400"
+              >
+                {watchlist.length === 0 && <option value="">觀察名單為空，請切換至自行輸入</option>}
+                {watchlist.map(w => (
+                  <option key={w['標的']} value={String(w['標的']).toUpperCase()}>
+                    {w['標的']} {w['名稱']}{w.isAlreadyHeld ? '（已持有）' : ''}{w.isRealData ? ` ｜ 現價 ${w.isUS ? '$' : ''}${formatPrice(w.currentPriceRaw)}` : ''}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            {sourceMode === 'CUSTOM' && (
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+                <div className="sm:col-span-4">
+                  <label className="block text-[11px] text-slate-400 mb-1">標的代號 (必填)</label>
+                  <input
+                    type="text"
+                    value={symbol}
+                    onChange={(e) => {
+                      const val = e.target.value.toUpperCase();
+                      setSymbol(val);
+                      setAmountManual(false);
+                      const liveFx = computeAutoFx(val, category);
+                      if (liveFx > 0) setFxRate(liveFx.toFixed(2));
+                      if (isCashOrDeposit(category, val)) setPrice('1');
+                    }}
+                    placeholder="2330.TW / NVDA / TWD-CASH"
+                    className="w-full bg-slate-900 border border-slate-600 rounded-lg px-2.5 py-2 text-xs text-white focus:outline-none focus:border-blue-400"
+                  />
+                </div>
+                <div className="sm:col-span-4">
+                  <label className="block text-[11px] text-slate-400 mb-1">標的名稱 (必填)</label>
+                  <input
+                    type="text"
+                    value={name}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setName(val);
+                      if (val.includes('債') && category === '股票') {
+                        setCategory('債券');
+                        setProfile('BOND_CORE');
+                      }
+                    }}
+                    placeholder="如 台積電 / 台幣高利定存"
+                    className="w-full bg-slate-900 border border-slate-600 rounded-lg px-2.5 py-2 text-xs text-white focus:outline-none focus:border-blue-400"
+                  />
+                </div>
+                <div className="sm:col-span-4">
+                  <label className="block text-[11px] text-slate-400 mb-1">類別</label>
+                  <select
+                    value={category}
+                    onChange={(e) => {
+                      const cat = e.target.value;
+                      setCategory(cat);
+                      setAmountManual(false);
+                      if (isCashOrDeposit(cat, symClean)) {
+                        setPrice('1');
+                        setStrategyOption(direction === '買入' ? '定存' : '轉投股市');
+                        setAutoAnalyze(false);
+                      } else if (cat === '債券') {
+                        setProfile('BOND_CORE');
+                        setAutoAnalyze(true);
+                      } else {
+                        setProfile('MARKET_CORE');
+                        setAutoAnalyze(true);
+                      }
+                    }}
+                    className="w-full bg-slate-900 border border-slate-600 rounded-lg px-2.5 py-2 text-xs text-white focus:outline-none focus:border-blue-400"
+                  >
+                    <option value="股票">股票</option>
+                    <option value="債券">債券</option>
+                    <option value="現金/高利率定存">現金/高利率定存</option>
+                  </select>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* 日期與方向 */}
+          <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+            <div className="sm:col-span-5">
+              <label className="block text-xs font-semibold text-slate-300 mb-1">2. 交易日期</label>
+              <input
+                type="date"
+                value={date}
+                onChange={(e) => setDate(e.target.value)}
+                className="w-full bg-slate-900 border border-slate-600 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-blue-400"
+              />
+            </div>
+            <div className="sm:col-span-7">
+              <label className="block text-xs font-semibold text-slate-300 mb-1">3. 交易方向</label>
+              <div className="grid grid-cols-3 gap-2">
+                {[
+                  { id: '買入', label: isCash ? '存入 / 新增' : '買入', active: 'bg-emerald-600 border-emerald-400 text-white' },
+                  { id: '減碼', label: isCash ? '提領 / 轉出' : '減碼', active: 'bg-amber-600 border-amber-400 text-white' },
+                  { id: '出清', label: isCash ? '結清' : '全數出清', active: 'bg-rose-600 border-rose-400 text-white' }
+                ].map(d => (
+                  <button
+                    key={d.id}
+                    type="button"
+                    onClick={() => handleDirectionChange(d.id)}
+                    className={`py-2 rounded-lg text-xs font-bold border transition-colors ${direction === d.id ? d.active : 'bg-slate-900/70 border-slate-700 text-slate-300 hover:bg-slate-700'}`}
+                  >
+                    {d.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {/* 價格、股數、匯率與金額 */}
+          <div className="bg-slate-900/60 border border-slate-700 rounded-xl p-3.5 space-y-3">
+            {direction !== '買入' && selectedHolding && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span className="text-slate-400 mr-1">快速帶入比例：</span>
+                {(isCash ? [0.25, 0.5, 1] : [0.2, 0.25, 0.35, 0.5, 1]).map(r => (
+                  <button
+                    key={r}
+                    type="button"
+                    onClick={() => handleQuickSellRatio(r)}
+                    className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-200 font-mono"
+                  >
+                    {r >= 1 ? '全部 100%' : `${Math.round(r * 100)}%`}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {isCash && !isForeignCash ? (
+              <div>
+                <label className="block text-xs text-slate-300 mb-1">
+                  台幣本金金額 (TWD)
+                </label>
+                <input
+                  type="number"
+                  min="1"
+                  step="1"
+                  value={amount}
+                  onChange={(e) => {
+                    setAmountManual(true);
+                    setAmount(e.target.value);
+                    setShares(e.target.value);
+                  }}
+                  placeholder="例如：300000"
+                  className="w-full bg-slate-800 border border-emerald-500/50 rounded-lg px-3 py-2 text-sm font-mono text-white focus:outline-none focus:border-emerald-400"
+                />
+                <p className="text-[10px] text-slate-400 mt-1">台幣現金／高利率定存自動以單價 1、股數 = 本金寫入。</p>
+              </div>
+            ) : isCash && isForeignCash ? (
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <div>
+                  <label className="block text-[11px] text-slate-300 mb-1">外幣金額 ({cashCurr})</label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    value={shares}
+                    onChange={(e) => { setAmountManual(false); setShares(e.target.value); }}
+                    placeholder="如 10000"
+                    className="w-full bg-slate-800 border border-slate-600 rounded-lg px-2.5 py-2 text-sm font-mono text-white focus:outline-none focus:border-emerald-400"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-300 mb-1">換匯匯率 ({cashCurr}/TWD)</label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    value={fxRate}
+                    onChange={(e) => { setAmountManual(false); setFxRate(e.target.value); }}
+                    className="w-full bg-slate-800 border border-slate-600 rounded-lg px-2.5 py-2 text-sm font-mono text-white focus:outline-none focus:border-emerald-400"
+                  />
+                </div>
+                <div>
+                  <div className="flex justify-between items-center mb-1">
+                    <label className="text-[11px] text-slate-300">台幣成本 (TWD)</label>
+                    {amountManual && (
+                      <button type="button" onClick={() => setAmountManual(false)} className="text-[10px] text-cyan-300 hover:underline">重算</button>
+                    )}
+                  </div>
+                  <input
+                    type="number"
+                    min="0"
+                    step="1"
+                    value={amount}
+                    onChange={(e) => { setAmountManual(true); setAmount(e.target.value); }}
+                    className="w-full bg-slate-800 border border-emerald-500/50 rounded-lg px-2.5 py-2 text-sm font-mono text-white focus:outline-none focus:border-emerald-400"
+                  />
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                <div className={`grid grid-cols-1 ${isUS ? 'sm:grid-cols-4' : 'sm:grid-cols-3'} gap-2.5`}>
+                  <div>
+                    <label className="block text-[11px] text-slate-300 mb-1">成交單價 ({isUS ? 'USD' : 'TWD'})</label>
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.0001"
+                      value={price}
+                      onChange={(e) => { setAmountManual(false); setPrice(e.target.value); }}
+                      placeholder="成交價"
+                      className="w-full bg-slate-800 border border-slate-600 rounded-lg px-2.5 py-2 text-sm font-mono text-white focus:outline-none focus:border-blue-400"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-300 mb-1">成交股數</label>
+                    <input
+                      type="number"
+                      min="0"
+                      step={isUS ? '0.0001' : '1'}
+                      value={shares}
+                      onChange={(e) => { setAmountManual(false); setShares(e.target.value); }}
+                      placeholder={isUS ? '如 10.5' : '如 1000'}
+                      className="w-full bg-slate-800 border border-slate-600 rounded-lg px-2.5 py-2 text-sm font-mono text-white focus:outline-none focus:border-blue-400"
+                    />
+                  </div>
+                  {isUS && (
+                    <div>
+                      <label className="block text-[11px] text-slate-300 mb-1">匯率 (USD/TWD)</label>
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        value={fxRate}
+                        onChange={(e) => { setAmountManual(false); setFxRate(e.target.value); }}
+                        className="w-full bg-slate-800 border border-slate-600 rounded-lg px-2.5 py-2 text-sm font-mono text-white focus:outline-none focus:border-blue-400"
+                      />
+                    </div>
+                  )}
+                  <div>
+                    <div className="flex justify-between items-center mb-1">
+                      <label className="text-[11px] text-yellow-300 font-semibold">台幣金額 (TWD)</label>
+                      {amountManual && (
+                        <button type="button" onClick={() => setAmountManual(false)} className="text-[10px] text-cyan-300 hover:underline">重算</button>
+                      )}
+                    </div>
+                    <input
+                      type="number"
+                      min="0"
+                      step="1"
+                      value={amount}
+                      onChange={(e) => { setAmountManual(true); setAmount(e.target.value); }}
+                      placeholder="自動試算"
+                      className="w-full bg-slate-800 border border-yellow-500/50 rounded-lg px-2.5 py-2 text-sm font-mono text-white focus:outline-none focus:border-yellow-400"
+                    />
+                  </div>
+                </div>
+                {!isUS && (
+                  <label className="inline-flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={applyFeeTax}
+                      onChange={(e) => { setAmountManual(false); setApplyFeeTax(e.target.checked); }}
+                      className="rounded border-slate-600 bg-slate-800 text-blue-500"
+                    />
+                    自動{direction === '買入' ? '加計預估手續費' : '扣除預估手續費與證交稅'}（折扣 {feeDiscount === 1 ? '無' : `${(feeDiscount * 10).toFixed(1)} 折`}）
+                  </label>
+                )}
+              </div>
+            )}
+
+            {buyPreviewText && <div className="text-[11px] text-emerald-300 font-mono">📊 {buyPreviewText}</div>}
+            {exceedWarning && (
+              <div className="text-[11px] text-amber-300 bg-amber-950/40 border border-amber-500/40 rounded px-2.5 py-1.5">
+                ⚠️ 填寫的數量超過目前帳面持有上限，帳本結算時將自動以剩餘持股／餘額為上限扣減。
+              </div>
+            )}
+            {direction === '出清' && !isCash && (
+              <div className="text-[11px] text-cyan-300">
+                ℹ️ 出清後系統將自動歸零成本、結算已實現損益，並重置波段高點、鎖利旗標與右側確認邊界。
+              </div>
+            )}
+          </div>
+
+          {/* 策略標籤與新標的預設策略 */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-semibold text-slate-300 mb-1">4. 交易策略標籤</label>
+              <select
+                value={strategyOption}
+                onChange={(e) => setStrategyOption(e.target.value)}
+                className="w-full bg-slate-900 border border-slate-600 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-blue-400"
+              >
+              {(isCash ? (direction === '買入' ? ['定存'] : (direction === '減碼' ? ['轉投股市', '提領'] : ['其他出清', '定存到期'])) : (TRADE_STRATEGY_OPTIONS[direction] || ['基礎買入'])).map(opt => (
+                <option key={opt} value={opt}>{opt}</option>
+              ))}
+              <option value="__CUSTOM__">自訂策略文字...</option>
+              </select>
+              {strategyOption === '__CUSTOM__' && (
+                <input
+                  type="text"
+                  value={customStrategy}
+                  onChange={(e) => setCustomStrategy(e.target.value)}
+                  placeholder="輸入自訂策略名稱"
+                  className="mt-2 w-full bg-slate-900 border border-slate-600 rounded-lg px-3 py-1.5 text-xs text-white focus:outline-none focus:border-blue-400"
+                />
+              )}
+            </div>
+
+            {!isCash && isBrandNewSymbol && (
+              <div>
+                <label className="block text-xs font-semibold text-slate-300 mb-1">新標的預設策略分類</label>
+                <div className="flex gap-2">
+                  <select
+                    value={profile}
+                    onChange={(e) => setProfile(e.target.value)}
+                    className="flex-1 bg-slate-900 border border-slate-600 rounded-lg px-2.5 py-2 text-xs text-white focus:outline-none focus:border-blue-400"
+                  >
+                    <option value="MARKET_CORE">市值型核心</option>
+                    <option value="BOND_CORE">債券型核心</option>
+                    <option value="THEME_SATELLITE">主題型衛星</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => setAutoAnalyze(!autoAnalyze)}
+                    className={`px-2.5 rounded-lg border text-[11px] font-semibold whitespace-nowrap ${autoAnalyze ? 'bg-purple-900/60 border-purple-400 text-purple-200' : 'bg-slate-900 border-slate-600 text-slate-400'}`}
+                  >
+                    {autoAnalyze ? 'AI:ON' : 'AI:OFF'}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* 寫入預覽 */}
+          <div className="bg-slate-900/80 border border-slate-700/80 rounded-lg px-3 py-2 text-[11px] font-mono text-slate-300">
+            <span className="text-slate-500 block text-[10px] mb-0.5">寫入「工作表1」資料預覽：</span>
+            {date || '--'} ｜ <b className="text-white">{symClean || '--'}</b> ({name || '--'}) ｜ <b className={direction === '買入' ? 'text-emerald-300' : direction === '減碼' ? 'text-amber-300' : 'text-rose-300'}>{direction}</b> ｜ {isCash && !isForeignCash ? formatCurrency(numAmount) : `${numShares || 0}股 @ ${numPrice || 0} (${formatCurrency(numAmount)})`} ｜ {finalStrategy || '--'}
+          </div>
+
+          {formError && (
+            <div className="bg-rose-950/60 border border-rose-500/60 rounded-lg px-3 py-2 text-xs text-rose-200">
+              {formError}
+            </div>
+          )}
+
+          <div className="flex items-center justify-end gap-2 pt-1">
+            <button
+              type="button"
+              disabled={isSubmitting}
+              onClick={onClose}
+              className="px-4 py-2 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200 text-xs font-semibold transition-colors disabled:opacity-40"
+            >
+              取消
+            </button>
+            <button
+              type="submit"
+              disabled={isSubmitting || !gasWebAppUrl?.trim()}
+              className="px-5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1.5 shadow-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              {isSubmitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+              {isSubmitting ? '寫入 Google 表單中...' : '確認並寫入 Google 表單'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+};
+
 const evaluateMacroAdvice = (m, fallback10Y) => {
   const cpi = m?.usCpiYoY?.value ?? null;
   const fed = m?.fedRate?.value ?? null;
@@ -1891,6 +2719,10 @@ const getLogicalTradingDate = (holidays = [], isEodApi = false) => {
 };
 
 const getTodayDate = () => getLogicalTradingDate(['20240228', '20250228', '20260227', '20260403', '20260406', '20260501', '20261231'], false);
+
+const getTodayTaipeiDateStr = () => new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Taipei', year: 'numeric', month: '2-digit', day: '2-digit'
+}).format(new Date());
 
 const isTaiwanTradingHours = (holidays = []) => {
   const { y, m, d, h, min } = getTaipeiTime();
@@ -2386,6 +3218,9 @@ const App = () => {
   const [newWatchName, setNewWatchName] = useState('');
   const [newWatchCategory, setNewWatchCategory] = useState('股票');
   const [newWatchProfile, setNewWatchProfile] = useState('MARKET_CORE');
+  const [isTradeModalOpen, setIsTradeModalOpen] = useState(false);
+  const [tradeModalPrefill, setTradeModalPrefill] = useState(null);
+  const [isSubmittingTrade, setIsSubmittingTrade] = useState(false);
   const [chatMessages, setChatMessages] = useState([{ role: 'assistant', content: '您好！我是您的 AI 投資助理。請試著問我：「核心資產績效如何？」' }]);
   const [chatInput, setChatInput] = useState('');
   const [isChatLoading, setIsChatLoading] = useState(false);
@@ -2530,7 +3365,7 @@ const App = () => {
     console.log = (...args) => handleLog('info', originalLog, ...args);
     console.warn = (...args) => handleLog('warn', originalWarn, ...args);
     console.error = (...args) => handleLog('error', originalError, ...args);
-    addLog('ok', 'INIT', 'Alpha 投資戰情室 V58.7 系統日誌已啟動');
+    addLog('ok', 'INIT', 'Alpha 投資戰情室 V58.8 系統日誌已啟動');
     return () => { console.log = originalLog; console.warn = originalWarn; console.error = originalError; };
   }, [addLog]);
 
@@ -2584,12 +3419,59 @@ const App = () => {
   const aggregatedHoldings = useMemo(() => ledgerResult.activeHoldings, [ledgerResult]);
   const clearedHoldings = useMemo(() => ledgerResult.clearedHoldings, [ledgerResult]);
 
+  // V58.8：雙視角 KPI 統計（總資產含現金定存；投入成本、未實現損益與主 ROI 排除現金定存，並保留含現金對照指標）
   const summary = useMemo(() => {
-    const totalCost = aggregatedHoldings.reduce((sum, item) => sum + item.costBasis, 0);
-    const totalValue = aggregatedHoldings.reduce((sum, item) => sum + item.marketValue, 0);
-    const totalPL = aggregatedHoldings.reduce((sum, item) => sum + item.profitLoss, 0);
+    let investedCost = 0;
+    let investedValue = 0;
+    let investedPL = 0;
+    let cashCost = 0;
+    let cashValue = 0;
+    let cashFxPL = 0;
+    let hasForeignCash = false;
+
+    aggregatedHoldings.forEach(item => {
+      const isCash = Boolean(item.isCashDeposit || isCashOrDeposit(item['類別'], item['標的']));
+      const cost = Number(item.costBasis) || 0;
+      const val = Number(item.marketValue) || 0;
+      const pl = Number(item.profitLoss) || 0;
+      if (isCash) {
+        cashCost += cost;
+        cashValue += val;
+        cashFxPL += pl;
+        if (item.isForeignCash) hasForeignCash = true;
+      } else {
+        investedCost += cost;
+        investedValue += val;
+        investedPL += pl;
+      }
+    });
+
+    const totalCost = investedCost + cashCost;
+    const totalValue = investedValue + cashValue;
+    const totalPL = investedPL + cashFxPL;
+    const investedROI = investedCost > 0 ? investedPL / investedCost : 0;
     const totalROI = totalCost > 0 ? totalPL / totalCost : 0;
-    return { totalCost, totalValue, totalPL, totalROI, totalRealizedPL: ledgerResult.totalRealizedPnlTwd };
+    const cashWeightPct = totalValue > 0 ? (cashValue / totalValue) * 100 : 0;
+
+    return {
+      totalValue,
+      totalCost: investedCost,
+      totalPL: investedPL,
+      totalROI: investedROI,
+      investedCost,
+      investedValue,
+      investedPL,
+      investedROI,
+      cashCost,
+      cashValue,
+      cashFxPL,
+      hasForeignCash,
+      cashWeightPct,
+      totalCostWithCash: totalCost,
+      totalPLWithCash: totalPL,
+      totalROIWithCash: totalROI,
+      totalRealizedPL: ledgerResult.totalRealizedPnlTwd
+    };
   }, [aggregatedHoldings, ledgerResult]);
 
   const allocationData = useMemo(() => {
@@ -3066,7 +3948,99 @@ const App = () => {
     syncRemoveWatchlistToSheet(symUpper);
     setToast(`已從觀察名單移除：${symUpper}`);
   };
+  const openTradeModal = useCallback((prefill = null) => {
+    setTradeModalPrefill(prefill ? { ...prefill } : null);
+    setIsTradeModalOpen(true);
+  }, []);
 
+  const handleRecordTrade = async (tradePayload) => {
+    const targetUrl = (gasWebAppUrl || '').trim();
+    if (!targetUrl) {
+      setToast('⚠️ 請先至「設定」填入 Google Apps Script 網址才能寫回試算表');
+      return { ok: false, message: '尚未設定 GAS 網址' };
+    }
+    setIsSubmittingTrade(true);
+    try {
+      const formData = new URLSearchParams();
+      formData.append('action', 'ADD_TRADE');
+      formData.append('date', tradePayload.date);
+      formData.append('symbol', tradePayload.symbol);
+      formData.append('name', tradePayload.name);
+      formData.append('category', tradePayload.category);
+      formData.append('direction', tradePayload.direction);
+      formData.append('price', String(tradePayload.price));
+      formData.append('shares', String(tradePayload.shares));
+      formData.append('strategy', tradePayload.strategy);
+      formData.append('amount', String(tradePayload.amount));
+      formData.append('autoAnalyze', tradePayload.autoAnalyze ? 'ON' : 'OFF');
+      if (tradePayload.profile) formData.append('profile', tradePayload.profile);
+
+      const res = await fetch(targetUrl, { method: 'POST', body: formData });
+      const resData = await res.json();
+      if (!resData || resData.status !== 'success') {
+        throw new Error(resData?.message || '試算表寫入失敗');
+      }
+
+      const newRow = resData.trade || {
+        日期: tradePayload.date,
+        標的: tradePayload.symbol,
+        名稱: tradePayload.name,
+        類別: tradePayload.category,
+        方向: tradePayload.direction,
+        價格: tradePayload.price,
+        股數: tradePayload.shares,
+        策略: tradePayload.strategy,
+        金額: tradePayload.amount,
+        自動分析: tradePayload.autoAnalyze ? 'ON' : 'OFF'
+      };
+
+      const nextRawData = [...(rawDataRef.current.length > 0 ? rawDataRef.current : rawData), newRow];
+      const isCash = isCashOrDeposit(newRow['類別'], newRow['標的']);
+
+      if (!isCash && !investmentSettings[newRow['標的']]) {
+        const normProf = normalizeStrategyProfile(tradePayload.profile) || getDefaultStrategyProfile(newRow['標的'], newRow['名稱'], newRow['類別'], 'CORE');
+        const resolvedType = STRATEGY_PROFILES[normProf]?.type || 'CORE';
+        const newEntry = {
+          type: resolvedType,
+          profile: normProf,
+          isDCA: false,
+          addon: 'PYRAMID',
+          addon2: 'NONE',
+          autoAnalyze: tradePayload.autoAnalyze !== false
+        };
+        setInvestmentSettings(prev => {
+          const next = { ...prev, [newRow['標的']]: newEntry };
+          try { localStorage.setItem('investment_settings', JSON.stringify(next)); } catch (e) {}
+          return next;
+        });
+        setAssetClassifications(prev => {
+          const next = { ...prev, [newRow['標的']]: resolvedType };
+          try { localStorage.setItem('investment_asset_classifications', JSON.stringify(next)); } catch (e) {}
+          return next;
+        });
+      }
+
+      processData(nextRawData, realTimePrices, etfExtraData);
+      addLog('ok', 'TRADE', `已寫入「工作表1」第 ${resData.rowIndex || '--'} 列：${newRow['日期']} ${newRow['標的']} ${newRow['方向']} ${newRow['股數']}股 @${newRow['價格']} ($${newRow['金額']})${resData.addedDirectionColumn ? '｜已自動補建「方向」欄位' : ''}`);
+      setToast(`✅ 交易已寫入 Google 表單！${newRow['標的']} ${newRow['方向']}`);
+      setIsTradeModalOpen(false);
+      setTradeModalPrefill(null);
+
+      const cashCurr = isCash ? getCashCurrencyCode(newRow['標的']) : null;
+      const fxTicker = (cashCurr && cashCurr !== 'TWD') ? (cashCurr === 'USD' ? 'TWD=X' : `${cashCurr}TWD=X`) : null;
+      const needsPrice = (!isCash && realTimePrices[newRow['標的']] == null) || (fxTicker && realTimePrices[fxTicker] == null);
+      if (needsPrice && fetchRealTimePricesRef.current) {
+        fetchRealTimePricesRef.current(nextRawData, false);
+      }
+      return { ok: true };
+    } catch (err) {
+      addLog('error', 'TRADE', `新增交易失敗：${err.message}`);
+      setToast(`❌ 寫入失敗：${err.message}`);
+      return { ok: false, message: err.message };
+    } finally {
+      setIsSubmittingTrade(false);
+    }
+  };
   const parseAndStoreCloudRows = useCallback((rows, sourceLabel = 'Google表單') => {
     if (!Array.isArray(rows) || rows.length === 0) return 0;
 
@@ -3875,8 +4849,8 @@ const App = () => {
       .map(b => `${b.label}: 目前${b.actualPct.toFixed(1)}%/目標${b.targetPct}%(差異${b.diffPct >= 0 ? '+' : ''}${b.diffPct.toFixed(1)}%${b.isCorePassiveDilution ? '｜防禦期核心只停買稀釋、不主動殺低賣出' : ''})`)
       .join('、');
     const macroContextStr = formatMacroPromptText(macroData);
-    const prompt = `角色：首席風險經理與投資長。
-評估投資組合：總資產${formatCurrency(summary.totalValue)}, 總損益${formatCurrency(summary.totalPL)}, 類別配置：${allocationStr}。
+     const prompt = `角色：首席風險經理與投資長。
+評估投資組合：總資產(含現金)${formatCurrency(summary.totalValue)}、其中純投資市值${formatCurrency(summary.investedValue)}／投入成本${formatCurrency(summary.investedCost)}／未實現淨損益${formatCurrency(summary.investedPL)}／純投資ROI=${formatPercent(summary.investedROI)}、現金與高利定存${formatCurrency(summary.cashValue)}(占總資產${summary.cashWeightPct.toFixed(1)}%${summary.hasForeignCash ? `／外幣匯兌損益${formatCurrency(summary.cashFxPL)}` : ''})、含現金總資產報酬率=${formatPercent(summary.totalROIWithCash)}、類別配置：${allocationStr}。
 ${macroContextStr},目前總經目標配置與籌碼差異：${targetGapStr}。
 
 請結合上述總體經濟環境（含殖利率ROC動量、利差陡峭化與薩姆規則狀態）與以下任務進行深度分析：
@@ -4729,7 +5703,15 @@ ${signalRules}
     if (!chatInput.trim() || !geminiApiKey) return;
     const userMsg = { role: 'user', content: chatInput }; setChatMessages(prev => [...prev, userMsg]); setChatInput(''); setIsChatLoading(true);
     const contextData = {
-      totalAssets: summary.totalValue, totalProfit: summary.totalPL, roi: summary.totalROI,
+      totalAssetsWithCash: summary.totalValue,
+      investedValue: summary.investedValue,
+      investedCost: summary.investedCost,
+      investedProfit: summary.investedPL,
+      investedRoi: summary.investedROI,
+      cashValue: summary.cashValue,
+      cashWeightPct: Number(summary.cashWeightPct.toFixed(1)),
+      totalRoiWithCash: summary.totalROIWithCash,
+      totalRealizedProfit: summary.totalRealizedPL,
       holdings: aggregatedHoldings.map(h => ({
         symbol: h['標的'], name: h['名稱'], value: h.marketValue, roi: h.roi,
         profile: h.isCashDeposit
@@ -5009,14 +5991,45 @@ ${signalRules}
   return (
     <div className="min-h-screen bg-slate-900 text-slate-100 font-sans pb-20 md:pb-0">
       {toast && <Toast message={toast} onClose={() => setToast(null)} />}
+	  <TradeRecordModal
+        isOpen={isTradeModalOpen}
+        onClose={() => setIsTradeModalOpen(false)}
+        onSubmit={handleRecordTrade}
+        isSubmitting={isSubmittingTrade}
+        holdings={sortedHoldings}
+        clearedHoldings={clearedHoldings}
+        watchlist={watchlistHoldings}
+        realTimePrices={realTimePrices}
+        usdRate={usdRate}
+        feeDiscount={feeDiscount}
+        gasWebAppUrl={gasWebAppUrl}
+        prefill={tradeModalPrefill}
+        onGoConfig={() => setActiveTab('config')}
+      />
       <nav className="hidden md:block border-b border-slate-700 bg-slate-800/50 backdrop-blur-md sticky top-0 z-50">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex items-center justify-between h-16">
           <div className="flex items-center">
             <div className="bg-blue-600 p-2 rounded-lg"><TrendingUp className="h-6 w-6 text-white" /></div>
-            <span className="ml-3 text-xl font-bold tracking-wider">Alpha 投資戰情室 <span className="text-xs font-mono text-blue-400 bg-blue-950/60 px-2 py-0.5 rounded border border-blue-500/30 ml-1">V58.7</span></span>
+            <span className="ml-3 text-xl font-bold tracking-wider">Alpha 投資戰情室 <span className="text-xs font-mono text-blue-400 bg-blue-950/60 px-2 py-0.5 rounded border border-blue-500/30 ml-1">V58.8</span></span>
             {usdRate !== 1 && <span className="ml-4 text-xs bg-slate-700 px-2 py-1 rounded text-slate-300 flex items-center"><Globe className="w-3 h-3 mr-1"/> USD/TWD: {usdRate.toFixed(2)}</span>}
           </div>
-          <div className="flex space-x-4">{['overview', 'history', 'chat', 'holdings', 'config'].map(tab => (<button key={tab} onClick={() => setActiveTab(tab)} className={`px-3 py-2 rounded-md text-sm font-medium transition-colors ${activeTab === tab ? 'bg-slate-900 text-blue-400' : 'text-slate-300 hover:bg-slate-700'}`}>{tab === 'overview' ? '資產總覽' : tab === 'history' ? '歷史走勢' : tab === 'chat' ? 'AI 助理' : tab === 'holdings' ? '持股明細' : '設定'}</button>))}</div>
+          <div className="flex space-x-4 items-center">
+            {['overview', 'history', 'chat', 'holdings', 'config'].map(tab => (
+              <button
+                key={tab}
+                onClick={() => setActiveTab(tab)}
+                className={`px-3 py-2 rounded-md text-sm font-medium transition-colors ${activeTab === tab ? 'bg-slate-900 text-blue-400' : 'text-slate-300 hover:bg-slate-700'}`}
+              >
+                {tab === 'overview' ? '資產總覽' : tab === 'history' ? '歷史走勢' : tab === 'chat' ? 'AI 助理' : tab === 'holdings' ? '持股明細' : '設定'}
+              </button>
+            ))}
+            <button
+              onClick={() => openTradeModal()}
+              className="px-3 py-1.5 rounded-lg text-sm font-semibold bg-emerald-600 hover:bg-emerald-500 text-white flex items-center gap-1 shadow transition-colors"
+            >
+              <PlusCircle className="w-4 h-4" />新增交易
+            </button>
+          </div>
         </div>
       </nav>
       <div className="md:hidden fixed bottom-0 left-0 right-0 bg-slate-800 border-t border-slate-700 z-50 flex justify-around py-3 pb-safe">
@@ -5029,11 +6042,7 @@ ${signalRules}
         {updateError && <div className="mb-6 bg-red-900/30 border border-red-500/30 rounded-lg p-3 flex items-center"><AlertTriangle className="w-5 h-5 text-red-400 mr-3 flex-shrink-0" /><span className="text-sm text-red-200">{String(updateError)}</span></div>}
         {activeTab === 'overview' && (
           <div className="space-y-8">
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-              {[ { label: '總資產現值', value: formatCurrency(summary.totalValue), icon: DollarSign, color: 'text-yellow-400', bg: 'bg-blue-900/50', iColor: 'text-blue-400' }, { label: '投入成本', value: formatCurrency(summary.totalCost), icon: Briefcase, color: 'text-white', bg: 'bg-purple-900/50', iColor: 'text-purple-400' }, { label: '未實現淨損益 (已扣稅費)', value: `${summary.totalPL > 0 ? '+' : ''}${formatCurrency(summary.totalPL)}`, icon: summary.totalPL >= 0 ? ArrowUpCircle : ArrowDownCircle, color: summary.totalPL >= 0 ? 'text-red-500' : 'text-green-500', bg: summary.totalPL >= 0 ? 'bg-red-900/30' : 'bg-green-900/30', iColor: summary.totalPL >= 0 ? 'text-red-500' : 'text-green-500' }, { label: '投資報酬率 (ROI)', value: `${summary.totalROI > 0 ? '+' : ''}${formatPercent(summary.totalROI)}`, icon: PieIcon, color: summary.totalROI >= 0 ? 'text-red-500' : 'text-green-500', bg: 'bg-slate-700', iColor: 'text-slate-300' } ].map((item, idx) => (
-                <div key={idx} className="bg-slate-800 p-5 rounded-xl border border-slate-700 shadow flex items-center"><div className={`flex-shrink-0 ${item.bg} rounded-md p-3`}><item.icon className={`h-6 w-6 ${item.iColor}`} /></div><div className="ml-5 flex-1 min-w-0"><p className="text-sm font-medium text-slate-400 truncate">{String(item.label)}</p><p className={`${getResponsiveFontSize(item.value)} font-bold ${item.color} whitespace-nowrap overflow-hidden text-ellipsis`}>{String(item.value)}</p></div></div>
-              ))}
-            </div>
+             <KpiSummaryCards summary={summary} />
             {(() => {
               const y10Val = macroData?.us10Y?.value ?? (usBondYields['10Y'] ? Number(usBondYields['10Y']) : null);
               const advice = evaluateMacroAdvice(macroData, y10Val);
@@ -5115,11 +6124,7 @@ ${signalRules}
           </div>
         )}
         {activeTab !== 'overview' && activeTab !== 'chat' && (
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4 mb-8">
-            {[ { label: '總資產現值', value: formatCurrency(summary.totalValue), icon: DollarSign, color: 'text-yellow-400', bg: 'bg-blue-900/50', iColor: 'text-blue-400' }, { label: '投入成本', value: formatCurrency(summary.totalCost), icon: Briefcase, color: 'text-white', bg: 'bg-purple-900/50', iColor: 'text-purple-400' }, { label: '未實現淨損益 (已扣稅費)', value: `${summary.totalPL > 0 ? '+' : ''}${formatCurrency(summary.totalPL)}`, icon: summary.totalPL >= 0 ? ArrowUpCircle : ArrowDownCircle, color: summary.totalPL >= 0 ? 'text-red-500' : 'text-green-500', bg: summary.totalPL >= 0 ? 'bg-red-900/30' : 'bg-green-900/30', iColor: summary.totalPL >= 0 ? 'text-red-500' : 'text-green-500' }, { label: '投資報酬率 (ROI)', value: `${summary.totalROI > 0 ? '+' : ''}${formatPercent(summary.totalROI)}`, icon: PieIcon, color: summary.totalROI >= 0 ? 'text-red-500' : 'text-green-500', bg: 'bg-slate-700', iColor: 'text-slate-300' } ].map((item, idx) => (
-              <div key={idx} className="bg-slate-800 p-5 rounded-xl border border-slate-700 shadow flex items-center"><div className={`flex-shrink-0 ${item.bg} rounded-md p-3`}><item.icon className={`h-6 w-6 ${item.iColor}`} /></div><div className="ml-5 flex-1 min-w-0"><p className="text-sm font-medium text-slate-400 truncate">{String(item.label)}</p><p className={`${getResponsiveFontSize(item.value)} font-bold ${item.color} whitespace-nowrap overflow-hidden text-ellipsis`}>{String(item.value)}</p></div></div>
-            ))}
-          </div>
+          <KpiSummaryCards summary={summary} className="mb-8" />
         )}
         {activeTab === 'chat' && (
           <div className="max-w-4xl mx-auto h-[70vh] flex flex-col bg-slate-800 rounded-xl border border-slate-700 shadow-lg overflow-hidden">
@@ -5202,6 +6207,23 @@ ${signalRules}
                     className="px-3 py-1.5 rounded-lg text-xs font-medium border border-slate-600 text-slate-300 hover:bg-slate-700 transition-colors flex items-center bg-slate-800" title="清除快取並重新抓取"
                   >
                     <RefreshCw className={`w-3 h-3 ${historyLoading ? 'animate-spin' : ''} md:mr-1`} /><span className="hidden md:inline">重抓</span>
+                  </button>
+				  <button
+                    onClick={() => {
+                      const info = tradableSymbols.find(t => t['標的'] === selectedHistorySymbol);
+                      if (!info) return;
+                      openTradeModal({
+                        symbol: info['標的'],
+                        name: info['名稱'],
+                        category: info['類別'],
+                        sourceMode: info.hasPosition ? 'HOLDING' : (info.isWatchlist ? 'WATCHLIST' : 'HOLDING'),
+                        direction: '買入'
+                      });
+                    }}
+                    disabled={!selectedHistorySymbol || isUiLocked}
+                    className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white transition-colors flex items-center gap-1 shadow-sm disabled:opacity-50"
+                  >
+                    <PlusCircle className="w-3.5 h-3.5" />記帳
                   </button>
                 </div>
               </div>
@@ -5729,7 +6751,15 @@ ${signalRules}
           <div className="space-y-4">
             <div className="flex justify-between items-center px-2">
               <h3 className="text-lg font-semibold text-white flex items-center"><FileText className="w-5 h-5 mr-2 text-blue-400" /> 持股明細表</h3>
-              <button onClick={() => fetchRealTimePrices(rawData, true)} className="text-xs flex items-center text-blue-400 hover:text-blue-300 transition-colors"><RefreshCw className={`w-3 h-3 mr-1 ${priceLoading ? 'animate-spin' : ''}`} />{priceLoading ? '更新中(強制)...' : '立即更新股價'}</button>
+              <div className="flex items-center gap-2">
+              <button
+                onClick={() => openTradeModal()}
+                className="text-xs px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold flex items-center gap-1 shadow transition-colors"
+              >
+              <PlusCircle className="w-3.5 h-3.5" />新增交易
+              </button>
+             <button onClick={() => fetchRealTimePrices(rawData, true)} className="text-xs flex items-center text-blue-400 hover:text-blue-300 transition-colors"><RefreshCw className={`w-3 h-3 mr-1 ${priceLoading ? 'animate-spin' : ''}`} />{priceLoading ? '更新中(強制)...' : '立即更新股價'}</button>
+           </div>
             </div>
             <div className="block md:hidden space-y-4">
               <div className="bg-slate-800 p-3 rounded-lg border border-slate-700 flex items-center space-x-2 overflow-x-auto">
@@ -6092,6 +7122,12 @@ ${signalRules}
                             >
                               <LineIcon className="w-3.5 h-3.5" />查看走勢 / AI分析
                             </button>
+							<button
+                              onClick={() => openTradeModal({ symbol: row['標的'], name: row['名稱'], category: row['類別'], sourceMode: 'WATCHLIST', direction: '買入' })}
+                              className="px-3 py-1.5 rounded bg-emerald-600/90 hover:bg-emerald-500 text-white text-xs font-medium flex items-center gap-1"
+                            >
+                            <PlusCircle className="w-3.5 h-3.5" />記帳
+                            </button>
                             <button
                               onClick={() => handleRemoveWatchlistItem(row['標的'])}
                               className="px-3 py-1.5 rounded bg-rose-950/70 hover:bg-rose-900 border border-rose-500/40 text-rose-300 text-xs flex items-center gap-1"
@@ -6206,6 +7242,12 @@ ${signalRules}
                                     className="px-2.5 py-1.5 rounded bg-blue-600/80 hover:bg-blue-600 text-white text-xs font-medium flex items-center gap-1 transition-colors shadow-sm"
                                   >
                                     <LineIcon className="w-3.5 h-3.5" />走勢 / AI
+                                  </button>
+								  <button
+                                   onClick={() => openTradeModal({ symbol: row['標的'], name: row['名稱'], category: row['類別'], sourceMode: 'WATCHLIST', direction: '買入' })}
+                                   className="px-2.5 py-1.5 rounded bg-emerald-600/90 hover:bg-emerald-500 text-white text-xs font-medium flex items-center gap-1 shadow-sm"
+                                  >
+                                  <PlusCircle className="w-3.5 h-3.5" />記帳
                                   </button>
                                   <button
                                     onClick={() => handleRemoveWatchlistItem(row['標的'])}
