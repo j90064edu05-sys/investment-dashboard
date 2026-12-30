@@ -15,26 +15,28 @@ import {
 } from 'lucide-react';
 
 /**
- * Alpha 投資戰情室 - 雲端自動 AI 分析引擎 (V58.8 新增買賣交易寫回與雙視角 KPI 支援版)
+ * Alpha 投資戰情室 - 前端互動儀表板與 AI 決策系統 (V58.9 交易 Note 備註與「方向 (選填)」欄位完整相容版)
  *
- * [V58.8 核心升級]
- * 1. 新增 ADD_TRADE POST API 端點 (寫回 Google 試算表「工作表1」)：
- *    - 支援 LockService 併發鎖定，避免多裝置同時寫入造成覆蓋。
- *    - 動態對應標題列欄位（日期 / 標的 / 名稱 / 類別 / 方向 / 價格 / 股數 / 策略 / 金額 / 自動分析）；若「工作表1」尚未建立「方向」等欄位會自動補建於表頭尾端。
- *    - 寫入前強制將「日期」與「標的」儲存格設為純文字格式 (@)，防止台股代號（如 0050）去零或日期自動變形。
- *    - 若為新進非現金標的且「AI_策略設定」尚未存在該標的，自動初始化預設策略分類。
- *    - 搭配前端雙視角 KPI（總資產含現金、投入成本／未實現損益／主 ROI 僅計股債並於副標保留含現金對照）。
+ * [V58.9 核心升級]
+ * 1. 新增交易 Note 備註欄位 (TradeRecordModal / handleRecordTrade)：
+ *    - 記帳彈窗新增「交易備註 (Note，選填)」輸入框（上限 200 字、自動清除換行與前後空白）並即時呈現於寫入預覽列。
+ *    - 送出時推播 note 欄位至後端 ADD_TRADE 端點（對齊試算表既有 Note 欄位並強制 @ 純文字防轉型），系統日誌同步顯示備註內容與補欄狀態。
+ * 2. 完整相容 Google 表單「方向 (選填)」欄位標題 (computePortfolioLedger)：
+ *    - 修復 CSV 重讀時漏讀「方向 (選填)」之問題，擴充比對「方向 / 方向 (選填) / 方向(選填) / 交易方向 / 買賣 / 動作」及含「方向」字樣之欄位標題。
+ * 3. 歷史走勢 K 線圖左側提示卡顯示交易 Note 備註（相容 Note / note / 備註，可選功能）。
  *
- * [承襲 V58.7 / V58.6 / V58.5 / V58.4 / V58.3 / V58.2 / V58.1 / V58-A / V57.2 完整功能]
+ * [承襲 V58.8 / V58.7 / V58.6 / V58.5 / V58.4 / V58.3 / V58.2 / V58.1 / V58-A / V57.2 完整功能]
+ * - 雙視角 KPI 摘要卡片 (KpiSummaryCards)：總資產含現金，投入成本／未實現損益／主 ROI 僅計股債並於副標保留含現金對照
+ * - 買賣／定存交易記帳彈窗 (TradeRecordModal)：支援目前持股／觀察名單／自行輸入三模式寫回 Google 表單「工作表1」
  * - 衰退期 (RECESSION) 實體經濟確認門檻（就業轉弱或利差倒掛確認，避免台股單日重挫誤判衰退）
- * - VIX 連續低於 20 交易日天數 (below20Streak) × 戰術微調雙遲滯狀態機 × 牛陡加碼債券 10Y >= 4.0% 殖利率地板
+ * - VIX 連續低於 20 交易日天數 (below20Streak) × 戰術微調雙遲滯狀態機 × 牛陡加碼債券 10Y >= 4.0% 殖利率地板 × 防禦期核心超配停買稀釋
  * - 債券型核心 (BOND_CORE) 方案 B：長債 +18%(-6% 減35% / -10% 減剩餘50%)、中短債 +10%(-4% / -7%)，永不因鎖利全清，保留約 32.5% 核心領息底倉
- * - 支援「現金/高利率定存」帳本與排程排除 (isCashOrDepositForGas)
- * - 分析報告時間 A 欄純文字格式 (@) 與 GET_REPORTS UTC+8 時區還原，根治慢 8 小時問題
- * - Yahoo query1/query2 雙主機 ＋ 證交所 (TWSE STOCK_DAY) ／ 櫃買中心 (TPEx tradingStock) 官方月日線補齊 ＋ GET_HISTORY 端點
- * - 觀察名單雲端分頁 (AI_觀察名單) 與全欄位策略雙向同步 (UPDATE_SYMBOL_SETTING / ADD_WATCHLIST / REMOVE_WATCHLIST)
- * - 程式級停利／停損明確價位與賣出股數執行引擎 (buildExitExecutionPlanForGas)
- * - 帳本閉環 (移動加權平均成本 × 出清歸零自動重置波段與右側確認邊界 × 鎖利防重複 SET_TRAILING_EXEC)
+ * - 支援「現金/高利率定存」帳本與排程排除 (isCashOrDeposit) 及外幣定存即時匯兌換算
+ * - 分析報告時間 UTC+8 正規化 (formatReportTimeTaipei)，根治慢 8 小時問題
+ * - 四層防遺失歷史 K 線引擎（GAS GET_HISTORY ＋ Yahoo 雙主機 ＋ 台股官方月日線補齊 ＋ 本地 30 日防退化快取 ＋ 昨收補位安全網）
+ * - 觀察名單管理與雲端雙向同步 (AI_觀察名單) ＋ 跨裝置自動補抓即時報價
+ * - 程式級停利／停損明確價位與賣出股數執行引擎 (buildExitExecutionPlan)
+ * - 帳本閉環 (移動加權平均成本 × 出清歸零自動重置波段與右側確認邊界 × 鎖利防重複 SET_TRAILING_EXEC) × 獨立系統執行日誌 (addLog)
  */
 
 const DEMO_DATA = [
@@ -439,7 +441,10 @@ const computePortfolioLedger = (rows = [], pricesMap = {}, extraMap = {}, feeDis
     const category = String(item['類別'] || '股票').trim();
     const isCashDeposit = isCashOrDeposit(category, symbol);
     const rawDate = normalizeDateStr(item['日期']);
-    const rawDir = item['方向'] ?? item['交易方向'] ?? item['買賣'] ?? item['動作'] ?? '';
+    const dirKey = ['方向', '方向 (選填)', '方向(選填)', '交易方向', '買賣', '動作']
+      .find(k => item[k] !== undefined && String(item[k]).trim() !== '')
+      || Object.keys(item).find(k => String(k || '').trim().includes('方向'));
+    const rawDir = dirKey ? item[dirKey] : '';
     const strat = String(item['策略'] || '').trim();
     let rawShares = parseFloat(item['股數']) || 0;
     let priceRaw = Math.abs(parseFloat(item['價格']) || 0);
@@ -1679,7 +1684,7 @@ const TargetAllocationPanel = ({ allocationPlan, advice }) => {
 
       {buckets.find(b => b.id === 'CASH_DEPOSIT')?.actualValue === 0 && (
         <div className="text-[11px] text-emerald-200/90 bg-emerald-950/35 border border-emerald-500/30 rounded-lg px-3 py-2">
-          💡 提示：目前帳本尚未登錄「現金/高利率定存」部位。您可在 Google 試算表「工作表1」新增一列，將類別填為 <b>現金/高利率定存</b>、標的填如 <b>TWD-CASH</b>（或外幣 <b>USD-TD</b>）、金額填存款本金，即會自動加總進總資產並即時計算防禦水位差異。
+          💡 提示：目前帳本尚未登錄「現金/高利率定存」部位。您可在 Google 試算表「my_investments」新增一列，將類別填為 <b>現金/高利率定存</b>、標的填如 <b>TWD-CASH</b>（或外幣 <b>USD-TD</b>）、金額填存款本金，即會自動加總進總資產並即時計算防禦水位差異。
         </div>
       )}
     </div>
@@ -1753,7 +1758,7 @@ const KpiSummaryCards = ({ summary, className = '' }) => {
   );
 };
 
-// V58.8：買賣／定存交易記帳彈窗（支援 目前持股 / 觀察名單 / 自行輸入，寫回 Google 表單「工作表1」）
+// V58.8：買賣／定存交易記帳彈窗（支援 目前持股 / 觀察名單 / 自行輸入，寫回 Google 表單「my_investments」）
 const TRADE_STRATEGY_OPTIONS = {
   '買入': ['基礎買入', '金字塔_S1', '金字塔_S2', '金字塔_S3', 'K值超賣', 'MA60有撐', 'MA120有撐', 'MA240有撐', '右側確認', '定存'],
   '減碼': ['逢高減碼', '鎖利1', '鎖利2', '轉投股市'],
@@ -1783,6 +1788,7 @@ const TradeRecordModal = ({
   const [customStrategy, setCustomStrategy] = useState('');
   const [autoAnalyze, setAutoAnalyze] = useState(true);
   const [formError, setFormError] = useState('');
+  const [note, setNote] = useState('');
 
   const allHoldingMap = useMemo(() => {
     const map = {};
@@ -1836,6 +1842,7 @@ const TradeRecordModal = ({
     setApplyFeeTax(false);
     setCustomStrategy('');
     setAmountManual(false);
+	setNote(prefill?.note || '');
 
     if (prefill?.symbol) {
       const symUpper = String(prefill.symbol).trim().toUpperCase();
@@ -2013,7 +2020,8 @@ const TradeRecordModal = ({
       amount: numAmount > 0 ? Math.round(numAmount) : Math.round(numPrice * numShares),
       strategy: finalStrategy || (isCash ? '定存' : (direction === '買入' ? '基礎買入' : direction)),
       autoAnalyze: !isCash && autoAnalyze,
-      profile: (!isCash && isBrandNewSymbol) ? profile : ''
+      profile: (!isCash && isBrandNewSymbol) ? profile : '',
+      note: String(note || '').replace(/\r?\n/g, ' ').trim()
     });
     if (res && !res.ok && res.message) {
       setFormError(res.message);
@@ -2475,10 +2483,25 @@ const TradeRecordModal = ({
             )}
           </div>
 
+          {/* V58.9：交易備註 (Note) */}
+          <div>
+            <label className="block text-xs font-semibold text-slate-300 mb-1">
+              5. 交易備註 (Note，選填)
+            </label>
+            <input
+              type="text"
+              maxLength={200}
+              value={note}
+              onChange={(e) => setNote(e.target.value)}
+              placeholder={isCash ? '例如：活存轉入／銀行高利定存利率與到期日' : '例如：券商手續費、除息前買進、觸發右側確認、定存轉投入'}
+              className="w-full bg-slate-900 border border-slate-600 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-blue-400"
+            />
+          </div>
+
           {/* 寫入預覽 */}
           <div className="bg-slate-900/80 border border-slate-700/80 rounded-lg px-3 py-2 text-[11px] font-mono text-slate-300">
-            <span className="text-slate-500 block text-[10px] mb-0.5">寫入「工作表1」資料預覽：</span>
-            {date || '--'} ｜ <b className="text-white">{symClean || '--'}</b> ({name || '--'}) ｜ <b className={direction === '買入' ? 'text-emerald-300' : direction === '減碼' ? 'text-amber-300' : 'text-rose-300'}>{direction}</b> ｜ {isCash && !isForeignCash ? formatCurrency(numAmount) : `${numShares || 0}股 @ ${numPrice || 0} (${formatCurrency(numAmount)})`} ｜ {finalStrategy || '--'}
+            <span className="text-slate-500 block text-[10px] mb-0.5">寫入「my_investments」資料預覽：</span>
+            {date || '--'} ｜ <b className="text-white">{symClean || '--'}</b> ({name || '--'}) ｜ <b className={direction === '買入' ? 'text-emerald-300' : direction === '減碼' ? 'text-amber-300' : 'text-rose-300'}>{direction}</b> ｜ {isCash && !isForeignCash ? formatCurrency(numAmount) : `${numShares || 0}股 @ ${numPrice || 0} (${formatCurrency(numAmount)})`} ｜ {finalStrategy || '--'}{note.trim() ? ` ｜ 備註:${note.trim()}` : ''}
           </div>
 
           {formError && (
@@ -3365,7 +3388,7 @@ const App = () => {
     console.log = (...args) => handleLog('info', originalLog, ...args);
     console.warn = (...args) => handleLog('warn', originalWarn, ...args);
     console.error = (...args) => handleLog('error', originalError, ...args);
-    addLog('ok', 'INIT', 'Alpha 投資戰情室 V58.8 系統日誌已啟動');
+    addLog('ok', 'INIT', 'Alpha 投資戰情室 V58.9 系統日誌已啟動');
     return () => { console.log = originalLog; console.warn = originalWarn; console.error = originalError; };
   }, [addLog]);
 
@@ -3974,6 +3997,7 @@ const App = () => {
       formData.append('amount', String(tradePayload.amount));
       formData.append('autoAnalyze', tradePayload.autoAnalyze ? 'ON' : 'OFF');
       if (tradePayload.profile) formData.append('profile', tradePayload.profile);
+	  if (tradePayload.note) formData.append('note', tradePayload.note);
 
       const res = await fetch(targetUrl, { method: 'POST', body: formData });
       const resData = await res.json();
@@ -3991,6 +4015,7 @@ const App = () => {
         股數: tradePayload.shares,
         策略: tradePayload.strategy,
         金額: tradePayload.amount,
+        Note: tradePayload.note || '',
         自動分析: tradePayload.autoAnalyze ? 'ON' : 'OFF'
       };
 
@@ -4021,7 +4046,7 @@ const App = () => {
       }
 
       processData(nextRawData, realTimePrices, etfExtraData);
-      addLog('ok', 'TRADE', `已寫入「工作表1」第 ${resData.rowIndex || '--'} 列：${newRow['日期']} ${newRow['標的']} ${newRow['方向']} ${newRow['股數']}股 @${newRow['價格']} ($${newRow['金額']})${resData.addedDirectionColumn ? '｜已自動補建「方向」欄位' : ''}`);
+      addLog('ok', 'TRADE', `已寫入「my_investments」第 ${resData.rowIndex || '--'} 列：${newRow['日期']} ${newRow['標的']} ${newRow['方向']} ${newRow['股數']}股 @${newRow['價格']} ($${newRow['金額']})${newRow['Note'] ? `｜備註:${newRow['Note']}` : ''}${resData.addedDirectionColumn ? '｜已自動補建「方向 (選填)」欄位' : ''}${resData.addedNoteColumn ? '｜已自動補建「Note」欄位' : ''}`);
       setToast(`✅ 交易已寫入 Google 表單！${newRow['標的']} ${newRow['方向']}`);
       setIsTradeModalOpen(false);
       setTradeModalPrefill(null);
@@ -6010,7 +6035,7 @@ ${signalRules}
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex items-center justify-between h-16">
           <div className="flex items-center">
             <div className="bg-blue-600 p-2 rounded-lg"><TrendingUp className="h-6 w-6 text-white" /></div>
-            <span className="ml-3 text-xl font-bold tracking-wider">Alpha 投資戰情室 <span className="text-xs font-mono text-blue-400 bg-blue-950/60 px-2 py-0.5 rounded border border-blue-500/30 ml-1">V58.8</span></span>
+            <span className="ml-3 text-xl font-bold tracking-wider">Alpha 投資戰情室 <span className="text-xs font-mono text-blue-400 bg-blue-950/60 px-2 py-0.5 rounded border border-blue-500/30 ml-1">V58.9</span></span>
             {usdRate !== 1 && <span className="ml-4 text-xs bg-slate-700 px-2 py-1 rounded text-slate-300 flex items-center"><Globe className="w-3 h-3 mr-1"/> USD/TWD: {usdRate.toFixed(2)}</span>}
           </div>
           <div className="flex space-x-4 items-center">
@@ -6264,6 +6289,17 @@ ${signalRules}
                             <TextRow label="日期" value={String(activeCandle.buyAction['日期'] || '').substring(5)} valueColor="text-white" />
                             <TextRow label="策略" value={String(activeCandle.buyAction['策略'] || '單筆')} valueColor="text-white" />
                             <TextRow label="買價" value={String(activeCandle.buyAction['價格'] ?? '')} valueColor="text-yellow-400" />
+							{(() => {
+                              const act = activeCandle.buyAction;
+                              const noteKey = ['Note', 'note', '備註'].find(k => act[k] !== undefined && String(act[k]).trim() !== '')
+                                || Object.keys(act).find(k => String(k || '').trim().toLowerCase().includes('note'));
+                              const noteVal = noteKey ? String(act[noteKey] || '').trim() : '';
+                              return noteVal ? (
+                                <div className="text-[9px] text-slate-300 border-t border-slate-700/60 mt-0.5 pt-0.5 break-words leading-tight" title={noteVal}>
+                                  📝 {noteVal}
+                                </div>
+                              ) : null;
+                            })()}
                           </div>
                         )}
                         <div className="flex gap-1 mb-1 mt-1">
